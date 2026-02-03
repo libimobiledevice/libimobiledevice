@@ -126,6 +126,7 @@ static void print_usage(int argc, char **argv, int is_error)
 		"  -n, --network         connect to network device (not recommended!)\n"
 		"  --container <appid>   Access container of given app\n"
 		"  --documents <appid>   Access Documents directory of given app\n"
+		"  --root                Access the root filesystem (com.apple.afc2, jailbroken devices)\n"
 		"  -h, --help            prints usage information\n" \
 		"  -d, --debug           enable communication debugging\n" \
 		"  -v, --version         prints version information\n" \
@@ -177,6 +178,7 @@ static void get_input(char *buf, int maxlen)
 
 #define OPT_DOCUMENTS 1
 #define OPT_CONTAINER 2
+#define OPT_ROOT 3
 
 int stop_requested = 0;
 
@@ -1448,6 +1450,7 @@ int main(int argc, char** argv)
 	house_arrest_client_t house_arrest = NULL;
 	const char* service_name = AFC_SERVICE_NAME;
 	int use_container = 0;
+	int use_root = 0;
 
 	int c = 0;
 	const struct option longopts[] = {
@@ -1458,6 +1461,7 @@ int main(int argc, char** argv)
 		{ "version", no_argument, NULL, 'v' },
 		{ "documents", required_argument, NULL, OPT_DOCUMENTS },
 		{ "container", required_argument, NULL, OPT_CONTAINER },
+		{ "root", no_argument, NULL, OPT_ROOT },
 		{ NULL, 0, NULL, 0}
 	};
 
@@ -1493,6 +1497,9 @@ int main(int argc, char** argv)
 #endif
 			printf("\n");
 			return 0;
+		case OPT_ROOT:
+			use_root = 1;
+			break;
 		case OPT_DOCUMENTS:
 			if (!*optarg) {
 				fprintf(stderr, "ERROR: '--documents' requires a non-empty app ID!\n");
@@ -1515,6 +1522,12 @@ int main(int argc, char** argv)
 			print_usage(argc, argv, 1);
 			return 2;
 		}
+	}
+
+	if (use_root && appid) {
+		fprintf(stderr, "ERROR: '--root' cannot be combined with '--documents' or '--container'.\n");
+		print_usage(argc, argv, 1);
+		return 2;
 	}
 
 	argc -= optind;
@@ -1569,6 +1582,8 @@ int main(int argc, char** argv)
 
 		if (appid) {
 			service_name = HOUSE_ARREST_SERVICE_NAME;
+		} else if (use_root) {
+			service_name = AFC_SERVICE_NAME_ALTERNATE;
 		}
 
 		ldret = lockdownd_start_service(lockdown, service_name, &service);
