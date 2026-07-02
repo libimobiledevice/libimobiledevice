@@ -21,6 +21,7 @@ cdef extern from "libimobiledevice/sbservices.h":
     sbservices_error_t sbservices_get_icon_pngdata(sbservices_client_t client, char *bundleId, char **pngdata, uint64_t *pngsize)
     sbservices_error_t sbservices_get_interface_orientation(sbservices_client_t client, sbservices_interface_orientation_t *interface_orientation)
     sbservices_error_t sbservices_get_home_screen_icon_metrics(sbservices_client_t client, plist.plist_t *metrics)
+    sbservices_error_t sbservices_get_home_screen_wallpaper_pngdata(sbservices_client_t client, char **pngdata, uint64_t *pngsize)
 
 cdef class SpringboardServicesError(BaseError):
     def __init__(self, *args, **kwargs):
@@ -107,4 +108,18 @@ cdef class SpringboardServicesClient(PropertyListService):
             except BaseError, e:
                 if c_node != NULL:
                     plist.plist_free(c_node)
+                raise
+
+    property home_screen_wallpaper_pngdata:
+        def __get__(self):
+            cdef:
+                char* pngdata = NULL
+                uint64_t pngsize
+                sbservices_error_t err
+            err = sbservices_get_home_screen_wallpaper_pngdata(self._c_client, &pngdata, &pngsize)
+            try:
+                self.handle_error(err)
+                return pngdata[:pngsize]
+            except BaseError, e:
+                free(pngdata)
                 raise
