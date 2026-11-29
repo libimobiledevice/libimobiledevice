@@ -136,7 +136,7 @@ heartbeat_error_t heartbeat_receive_with_timeout(heartbeat_client_t client, plis
 	if (res != HEARTBEAT_E_SUCCESS || !outplist) {
 		debug_info("Could not receive plist, error %d", res);
 		plist_free(outplist);
-		return HEARTBEAT_E_MUX_ERROR;
+		return (res != HEARTBEAT_E_SUCCESS) ? res : HEARTBEAT_E_PLIST_ERROR;
 	}
 
 	*plist = outplist;
