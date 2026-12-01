@@ -19,6 +19,12 @@ target specific device by UDID.
 .B \-n, \-\-network
 connect to network device.
 .TP
+.B \-\-pass-signal SIGNAL
+pass SIGNAL through debugserver to the application instead of stopping the
+debug session. This option may be specified multiple times. SIGNAL may be an
+uppercase Darwin signal name with an optional "SIG" prefix, or a decimal
+target signal number.
+.TP
 .B \-e, \-\-env NAME=VALUE
 set environment variable NAME to VALUE.
 .TP
