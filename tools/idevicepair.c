@@ -32,6 +32,11 @@
 #include <getopt.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <conio.h>
@@ -47,6 +52,90 @@
 #include <plist/plist.h>
 
 static char *udid = NULL;
+
+static int fetch_pair_record(const char *device_id, const char *output, plist_t record)
+{
+	struct stat info;
+	char *path = NULL;
+	char *xml = NULL;
+	uint32_t length = 0;
+	FILE *file = NULL;
+#ifndef _WIN32
+	int fd = -1;
+#endif
+	int created = 0;
+	int result = -1;
+	int saved_errno;
+	if (!device_id || !*device_id || strlen(device_id) > 128 ||
+		strspn(device_id, "0123456789abcdefABCDEF-") != strlen(device_id) ||
+		!output || !*output || !record) {
+		errno = EINVAL;
+		return -1;
+	}
+#ifndef _WIN32
+	if (!lstat(output, &info)) {
+#else
+	if (!stat(output, &info)) {
+#endif
+#ifdef _MSC_VER
+		if ((info.st_mode & _S_IFMT) != _S_IFDIR) {
+#else
+		if (!S_ISDIR(info.st_mode)) {
+#endif
+			errno = EEXIST;
+			return -1;
+		}
+		size_t size = strlen(output) + strlen(device_id) + sizeof("/.plist");
+		path = malloc(size);
+		if (!path) return -1;
+		snprintf(path, size, "%s/%s.plist", output, device_id);
+	} else if (errno == ENOENT) {
+		size_t size = strlen(output) + 1;
+		path = malloc(size);
+		if (!path) return -1;
+		memcpy(path, output, size);
+	} else {
+		return -1;
+	}
+	if (plist_to_xml(record, &xml, &length) != PLIST_ERR_SUCCESS || !xml) {
+		errno = EIO;
+		goto out;
+	}
+#ifndef _WIN32
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0) goto out;
+	created = 1;
+	file = fdopen(fd, "wb");
+	if (!file) goto out;
+	fd = -1;
+#else
+	file = fopen(path, "wbx");
+	if (!file) goto out;
+	created = 1;
+#endif
+	if (fwrite(xml, 1, length, file) != length) {
+		errno = EIO;
+		goto out;
+	}
+	if (fclose(file)) {
+		file = NULL;
+		errno = EIO;
+		goto out;
+	}
+	file = NULL;
+	result = 0;
+out:
+	saved_errno = errno;
+	if (file) fclose(file);
+#ifndef _WIN32
+	if (fd >= 0) close(fd);
+#endif
+	if (result && created) remove(path);
+	free(xml);
+	free(path);
+	if (result) errno = saved_errno;
+	return result;
+}
 
 #ifdef HAVE_WIRELESS_PAIRING
 
@@ -158,9 +247,11 @@ static void print_usage(int argc, char **argv, int is_error)
 		"  validate     validate if device is paired with this host\n"
 		"  unpair       unpair device with this host\n"
 		"  list         list devices paired with this host\n"
+		"  fetch        securely export a classic pairing record from usbmuxd\n"
 		"\n"
 		"The following OPTIONS are accepted:\n"
 		"  -u, --udid UDID  target specific device by UDID\n"
+		"  -o, --output PATH  fetch: write to PATH, or PATH/UDID.plist if PATH is a directory\n"
 	);
 #ifdef HAVE_WIRELESS_PAIRING
 	fprintf(is_error ? stderr : stdout,
@@ -195,6 +286,7 @@ int main(int argc, char **argv)
 	static struct option longopts[] = {
 		{ "help",    no_argument,       NULL, 'h' },
 		{ "udid",    required_argument, NULL, 'u' },
+		{ "output",  required_argument, NULL, 'o' },
 #ifdef HAVE_WIRELESS_PAIRING
 		{ "wireless", no_argument,      NULL, 'w' },
 		{ "network", no_argument,       NULL, 'n' },
@@ -205,9 +297,9 @@ int main(int argc, char **argv)
 		{ NULL, 0, NULL, 0}
 	};
 #ifdef HAVE_WIRELESS_PAIRING
-#define SHORT_OPTIONS "hu:wndv"
+#define SHORT_OPTIONS "hu:o:wndv"
 #else
-#define SHORT_OPTIONS "hu:dv"
+#define SHORT_OPTIONS "hu:o:dv"
 #endif
 	lockdownd_client_t client = NULL;
 	idevice_t device = NULL;
@@ -218,12 +310,13 @@ int main(int argc, char **argv)
 	char *type = NULL;
 	int use_network = 0;
 	int wireless_pairing = 0;
+	const char *output_path = NULL;
 #ifdef HAVE_WIRELESS_PAIRING
 	plist_t host_info_plist = NULL;
 #endif
 	char *cmd;
 	typedef enum {
-		OP_NONE = 0, OP_PAIR, OP_VALIDATE, OP_UNPAIR, OP_LIST, OP_HOSTID, OP_SYSTEMBUID
+		OP_NONE = 0, OP_PAIR, OP_VALIDATE, OP_UNPAIR, OP_LIST, OP_HOSTID, OP_SYSTEMBUID, OP_FETCH
 	} op_t;
 	op_t op = OP_NONE;
 
@@ -241,6 +334,9 @@ int main(int argc, char **argv)
 			}
 			free(udid);
 			udid = strdup(optarg);
+			break;
+		case 'o':
+			output_path = optarg;
 			break;
 #ifdef HAVE_WIRELESS_PAIRING
 		case 'w':
@@ -325,9 +421,26 @@ int main(int argc, char **argv)
 		op = OP_HOSTID;
 	} else if (!strcmp(cmd, "systembuid")) {
 		op = OP_SYSTEMBUID;
+	} else if (!strcmp(cmd, "fetch")) {
+		op = OP_FETCH;
 	} else {
 		fprintf(stderr, "ERROR: Invalid command '%s' specified\n", cmd);
 		print_usage(argc, argv, 1);
+		result = EXIT_FAILURE;
+		goto leave;
+	}
+	if (output_path && op != OP_FETCH) {
+		fprintf(stderr, "ERROR: --output is only supported with fetch.\n");
+		result = EXIT_FAILURE;
+		goto leave;
+	}
+	if (op == OP_FETCH && (!output_path || !*output_path)) {
+		fprintf(stderr, "ERROR: fetch requires --output PATH.\n");
+		result = EXIT_FAILURE;
+		goto leave;
+	}
+	if (op == OP_FETCH && output_path[0] == '-') {
+		fprintf(stderr, "ERROR: --output PATH must not begin with '-'; specify a file path.\n");
 		result = EXIT_FAILURE;
 		goto leave;
 	}
@@ -400,6 +513,22 @@ int main(int argc, char **argv)
 		plist_free(pair_record);
 
 		result = EXIT_SUCCESS;
+		goto leave;
+	}
+	if (op == OP_FETCH) {
+		plist_t pair_record = NULL;
+		if (userpref_read_pair_record(udid, &pair_record) != USERPREF_E_SUCCESS || !pair_record) {
+			fprintf(stderr, "ERROR: Could not read the pairing record for %s.\n", udid);
+			result = EXIT_FAILURE;
+		} else {
+			if (fetch_pair_record(udid, output_path, pair_record)) {
+				fprintf(stderr, "ERROR: Could not export pairing record: %s\n", strerror(errno));
+				result = EXIT_FAILURE;
+			} else {
+				result = EXIT_SUCCESS;
+			}
+		}
+		plist_free(pair_record);
 		goto leave;
 	}
 
