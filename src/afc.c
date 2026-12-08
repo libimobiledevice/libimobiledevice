@@ -945,12 +945,12 @@ afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint
 
 afc_error_t afc_file_write(afc_client_t client, uint64_t handle, const char *data, uint32_t length, uint32_t *bytes_written)
 {
-	uint32_t current_count = 0;
 	uint32_t bytes_loc = 0;
 	afc_error_t ret = AFC_E_SUCCESS;
 
 	if (!client || !client->afc_packet || !client->parent || !bytes_written || (handle == 0))
 		return AFC_E_INVALID_ARG;
+	*bytes_written = 0;
 
 	uint32_t data_len = 8;
 
@@ -960,13 +960,9 @@ afc_error_t afc_file_write(afc_client_t client, uint64_t handle, const char *dat
 
 	*(uint64_t*)(AFC_PACKET_DATA_PTR) = handle;
 	ret = afc_dispatch_packet(client, AFC_OP_FILE_WRITE, data_len, data, length, &bytes_loc);
-
-	current_count += bytes_loc - (sizeof(AFCPacket) + 8);
-
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		*bytes_written = current_count;
-		return AFC_E_SUCCESS;
+		return ret;
 	}
 
 	ret = afc_receive_data(client, NULL, &bytes_loc);
@@ -974,7 +970,9 @@ afc_error_t afc_file_write(afc_client_t client, uint64_t handle, const char *dat
 	if (ret != AFC_E_SUCCESS) {
 		debug_info("Failed to receive reply (%d)", ret);
 	}
-	*bytes_written = current_count;
+	if (ret == AFC_E_SUCCESS) {
+		*bytes_written = length;
+	}
 	return ret;
 }
 
