@@ -94,10 +94,12 @@ static afc_error_t service_to_afc_error(service_error_t err)
 
 afc_error_t afc_client_new_with_service_client(service_client_t service_client, afc_client_t *client)
 {
-	if (!service_client)
+	if (!service_client || !client)
 		return AFC_E_INVALID_ARG;
 
 	afc_client_t client_loc = (afc_client_t) malloc(sizeof(struct afc_client_private));
+	if (!client_loc)
+		return AFC_E_NO_MEM;
 	client_loc->parent = service_client;
 	client_loc->free_parent = 0;
 
@@ -120,7 +122,7 @@ afc_error_t afc_client_new_with_service_client(service_client_t service_client, 
 
 afc_error_t afc_client_new(idevice_t device, lockdownd_service_descriptor_t service, afc_client_t * client)
 {
-	if (!device || !service || service->port == 0)
+	if (!device || !service || service->port == 0 || !client)
 		return AFC_E_INVALID_ARG;
 
 	service_client_t parent = NULL;
@@ -633,22 +635,28 @@ afc_error_t afc_get_device_info_plist(afc_client_t client, plist_t *device_infor
 afc_error_t afc_get_device_info_key(afc_client_t client, const char *key, char **value)
 {
 	afc_error_t ret = AFC_E_INTERNAL_ERROR;
-	char **kvps, **ptr;
+	char **kvps = NULL, **ptr;
 
-	*value = NULL;
-	if (key == NULL)
+	if (!key || !value)
 		return AFC_E_INVALID_ARG;
+	*value = NULL;
 
 	ret = afc_get_device_info(client, &kvps);
 	if (ret != AFC_E_SUCCESS)
 		return ret;
+	if (!kvps)
+		return AFC_E_NOT_ENOUGH_DATA;
 
-	for (ptr = kvps; *ptr; ptr++) {
+	for (ptr = kvps; *ptr && *(ptr+1); ptr += 2) {
 		if (!strcmp(*ptr, key)) {
 			*value = strdup(*(ptr+1));
+			if (!*value)
+				ret = AFC_E_NO_MEM;
 			break;
 		}
 	}
+	if (*ptr && !*(ptr+1))
+		ret = AFC_E_NOT_ENOUGH_DATA;
 	for (ptr = kvps; *ptr; ptr++) {
 		free(*ptr);
 	}
@@ -839,7 +847,7 @@ afc_error_t afc_get_file_info_plist(afc_client_t client, const char *path, plist
 
 afc_error_t afc_file_open(afc_client_t client, const char *filename, afc_file_mode_t file_mode, uint64_t *handle)
 {
-	if (!client || !client->parent || !client->afc_packet)
+	if (!client || !client->parent || !client->afc_packet || !filename || !handle)
 		return AFC_E_INVALID_ARG;
 
 	//uint64_t file_mode_loc = htole64(file_mode);
@@ -1082,7 +1090,7 @@ afc_error_t afc_file_tell(afc_client_t client, uint64_t handle, uint64_t *positi
 	uint32_t bytes = 0;
 	afc_error_t ret = AFC_E_UNKNOWN_ERROR;
 
-	if (!client || (handle == 0))
+	if (!client || (handle == 0) || !position)
 		return AFC_E_INVALID_ARG;
 
 	uint32_t data_len = 8;
