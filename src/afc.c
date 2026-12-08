@@ -502,12 +502,13 @@ static plist_t *make_dictionary(char *tokens, size_t length)
 static int _afc_check_packet_buffer(afc_client_t client, uint32_t data_len)
 {
 	if (data_len > client->packet_extra) {
-		client->packet_extra = (data_len & ~8) + 8;
-		AFCPacket* newpkt = (AFCPacket*)realloc(client->afc_packet, sizeof(AFCPacket) + client->packet_extra);
+		uint32_t packet_extra = (data_len & ~8) + 8;
+		AFCPacket* newpkt = (AFCPacket*)realloc(client->afc_packet, sizeof(AFCPacket) + packet_extra);
 		if (!newpkt) {
 			return -1;
 		}
 		client->afc_packet = newpkt;
+		client->packet_extra = packet_extra;
 	}
 	return 0;
 }
