@@ -25,20 +25,11 @@
 #include <string.h>
 #include <stdlib.h>
 
-#ifndef _MSC_VER
-#include <unistd.h>
-#endif
-
 #include <plist/plist.h>
 
 #include "notification_proxy.h"
 #include "property_list_service.h"
 #include "common/debug.h"
-
-#ifdef _WIN32
-#include <windows.h>
-#define sleep(x) Sleep(x*1000)
-#endif
 
 struct np_thread {
 	np_client_t client;
@@ -342,7 +333,6 @@ void* np_notifier( void* arg )
 			free(notification);
 			notification = NULL;
 		}
-		sleep(1);
 	}
 	if (npt) {
 		free(npt);
