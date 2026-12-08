@@ -871,7 +871,7 @@ afc_error_t afc_file_open(afc_client_t client, const char *filename, afc_file_mo
 	/* Receive the data */
 	char* data = NULL;
 	ret = afc_receive_data(client, &data, &bytes);
-	if ((ret == AFC_E_SUCCESS) && (bytes > 0) && data) {
+	if ((ret == AFC_E_SUCCESS) && (bytes >= sizeof(uint64_t)) && data) {
 		afc_unlock(client);
 
 		/* Get the file handle */
@@ -886,7 +886,7 @@ afc_error_t afc_file_open(afc_client_t client, const char *filename, afc_file_mo
 
 	afc_unlock(client);
 
-	return ret;
+	return ret == AFC_E_SUCCESS ? AFC_E_NOT_ENOUGH_DATA : ret;
 }
 
 afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint32_t length, uint32_t *bytes_read)
@@ -1099,10 +1099,12 @@ afc_error_t afc_file_tell(afc_client_t client, uint64_t handle, uint64_t *positi
 
 	/* Receive the data */
 	ret = afc_receive_data(client, &buffer, &bytes);
-	if (bytes > 0 && buffer) {
+	if (ret == AFC_E_SUCCESS && bytes >= sizeof(uint64_t) && buffer) {
 		/* Get the position */
 		memcpy(position, buffer, sizeof(uint64_t));
 		*position = le64toh(*position);
+	} else if (ret == AFC_E_SUCCESS) {
+		ret = AFC_E_NOT_ENOUGH_DATA;
 	}
 	free(buffer);
 
