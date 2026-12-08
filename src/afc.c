@@ -319,6 +319,7 @@ static afc_error_t afc_receive_data(afc_client_t client, char **bytes, uint32_t 
 		if (err != AFC_E_SUCCESS) {
 			free(buf);
 			debug_info("Failed to receive data: %s (%d)", afc_strerror(err), err);
+			return err;
 		}
 		if (recv_len <= 0) {
 			free(buf);
@@ -890,15 +891,18 @@ afc_error_t afc_file_open(afc_client_t client, const char *filename, afc_file_mo
 afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint32_t length, uint32_t *bytes_read)
 {
 	char *input = NULL;
-	uint32_t current_count = 0, bytes_loc = 0;
+	uint32_t bytes_loc = 0;
 	struct readinfo {
 		uint64_t handle;
 		uint64_t size;
 	};
 	afc_error_t ret = AFC_E_SUCCESS;
 
-	if (!client || !client->afc_packet || !client->parent || handle == 0)
+	if (!client || !client->afc_packet || !client->parent || handle == 0 || !bytes_read || (length && !data))
 		return AFC_E_INVALID_ARG;
+	*bytes_read = 0;
+	if (!length)
+		return AFC_E_SUCCESS;
 	debug_info("called for length %i", length);
 
 	//uint32_t data_len = 8 + 8;
@@ -912,34 +916,30 @@ afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint
 	ret = afc_dispatch_packet(client, AFC_OP_FILE_READ, sizeof(struct readinfo), NULL, 0, &bytes_loc);
 	if (ret != AFC_E_SUCCESS) {
 		afc_unlock(client);
-		return AFC_E_NOT_ENOUGH_DATA;
+		return ret;
 	}
 	/* Receive the data */
 	ret = afc_receive_data(client, &input, &bytes_loc);
 	debug_info("afc_receive_data returned error: %d", ret);
 	debug_info("bytes returned: %i", bytes_loc);
 	if (ret != AFC_E_SUCCESS) {
+		free(input);
 		afc_unlock(client);
 		return ret;
 	}
-	if (bytes_loc == 0) {
-		if (input)
-			free(input);
+	if (bytes_loc > length || (bytes_loc && !input)) {
+		free(input);
 		afc_unlock(client);
-		*bytes_read = current_count;
-		/* FIXME: check that's actually a success */
-		return ret;
+		return bytes_loc > length ? AFC_E_TOO_MUCH_DATA : AFC_E_NOT_ENOUGH_DATA;
 	}
 	if (input) {
 		debug_info("%d", bytes_loc);
-		memcpy(data + current_count, input, (bytes_loc > length) ? length : bytes_loc);
+		memcpy(data, input, bytes_loc);
 		free(input);
-		input = NULL;
-		current_count += (bytes_loc > length) ? length : bytes_loc;
 	}
 
 	afc_unlock(client);
-	*bytes_read = current_count;
+	*bytes_read = bytes_loc;
 	return ret;
 }
 
