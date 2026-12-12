@@ -991,6 +991,15 @@ static ssl_cb_ret_type_t internal_ssl_read(idevice_connection_t connection, char
 				debug_info("ERROR: %s returned %d", (timeout == (unsigned int)-1) ? "internal_connection_receive" : "internal_connection_receive_timeout", res);
 			}
 			connection->status = res;
+#ifdef HAVE_GNUTLS
+			/* Tell GnuTLS why the pull function failed. Without this, GnuTLS
+			 * looks at the system errno, which is unrelated here, and treats a
+			 * receive timeout as a fatal GNUTLS_E_PULL_ERROR that invalidates
+			 * the session, so every following read fails as well. */
+			if (connection->ssl_data && connection->ssl_data->session) {
+				gnutls_transport_set_errno(connection->ssl_data->session, (res == IDEVICE_E_TIMEOUT) ? EAGAIN : EIO);
+			}
+#endif
 			return -1;
 		}
 		debug_info("read %i bytes", bytes);
