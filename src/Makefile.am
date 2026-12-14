@@ -36,6 +36,7 @@ libimobiledevice_1_0_la_SOURCES = \
 	device_link_service.c device_link_service.h \
 	lockdown.c lockdown.h \
 	lockdown-cu.c \
+	crypto-common.c crypto-common.h \
 	afc.c afc.h \
 	file_relay.c file_relay.h \
 	notification_proxy.c notification_proxy.h \

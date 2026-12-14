@@ -48,18 +48,9 @@
 #include <libimobiledevice-glue/tlv.h>
 
 #if defined(HAVE_OPENSSL)
-#include <openssl/hmac.h>
-#include <openssl/evp.h>
 #include <openssl/rand.h>
-#if defined(LIBRESSL_VERSION_NUMBER) && (LIBRESSL_VERSION_NUMBER < 0x2030200fL)
-#include <openssl/chacha.h>
-#include <openssl/poly1305.h>
-#endif
 #elif defined(HAVE_GCRYPT)
 #include <gcrypt.h>
-#elif defined(HAVE_MBEDTLS)
-#include <mbedtls/md.h>
-#include <mbedtls/chachapoly.h>
 #endif
 
 #ifdef __APPLE__
@@ -76,6 +67,7 @@
 
 #include "srp.h"
 #include "ed25519.h"
+#include "crypto-common.h"
 
 /* {{{ SRP6a parameters */
 static const unsigned char kSRPModulus3072[384] = {
@@ -106,377 +98,6 @@ static const unsigned char kSRPModulus3072[384] = {
 };
 
 static const unsigned char kSRPGenerator5 = 5;
-/* }}} */
-
-/* {{{ HKDF */
-#if defined(HAVE_OPENSSL)
-#define MD_ALGO_SHA512 EVP_sha512()
-typedef const EVP_MD* MD_ALGO_TYPE_T;
-#define MD_ALGO_DIGEST_SIZE EVP_MD_size
-#define MD_MAX_DIGEST_SIZE EVP_MAX_MD_SIZE
-
-#elif defined(HAVE_GCRYPT)
-#define MD_ALGO_SHA512 GCRY_MD_SHA512
-typedef int MD_ALGO_TYPE_T;
-#define MD_ALGO_DIGEST_SIZE gcry_md_get_algo_dlen
-#define MD_MAX_DIGEST_SIZE 64
-
-static void HMAC(MD_ALGO_TYPE_T md, unsigned char* key, unsigned int key_len, unsigned char* data, unsigned int data_len, unsigned char* out, unsigned int* out_len)
-{
-	gcry_md_hd_t hd;
-	if (gcry_md_open(&hd, md, GCRY_MD_FLAG_HMAC)) {
-		debug_info("gcry_md_open() failed");
-		return;
-	}
-	if (gcry_md_setkey(hd, key, key_len)) {
-		gcry_md_close (hd);
-		debug_info("gcry_md_setkey() failed");
-		return;
-	}
-	gcry_md_write(hd, data, data_len);
-
-	unsigned char* digest = gcry_md_read(hd, md);
-	if (!digest) {
-		gcry_md_close(hd);
-		debug_info("gcry_md_read() failed");
-		return;
-	}
-
-	*out_len = gcry_md_get_algo_dlen(md);
-	memcpy(out, digest, *out_len);
-	gcry_md_close(hd);
-}
-#elif defined(HAVE_MBEDTLS)
-#define MD_ALGO_SHA512 MBEDTLS_MD_SHA512
-typedef mbedtls_md_type_t MD_ALGO_TYPE_T;
-#define MD_ALGO_DIGEST_SIZE(x) mbedtls_md_get_size(mbedtls_md_info_from_type(x))
-#define MD_MAX_DIGEST_SIZE MBEDTLS_MD_MAX_SIZE
-
-static void HMAC(MD_ALGO_TYPE_T md, unsigned char* key, unsigned int key_len, unsigned char* data, unsigned int data_len, unsigned char* out, unsigned int* out_len)
-{
-	mbedtls_md_context_t mdctx;
-	mbedtls_md_init(&mdctx);
-	int mr = mbedtls_md_setup(&mdctx, mbedtls_md_info_from_type(md), 1);
-	if (mr != 0) {
-		debug_info("mbedtls_md_setup() failed: %d", mr);
-		return;
-	}
-
-	mr = mbedtls_md_hmac_starts(&mdctx, key, key_len);
-	if (mr != 0) {
-		mbedtls_md_free(&mdctx);
-		debug_info("mbedtls_md_hmac_starts() failed: %d", mr);
-		return;
-	}
-
-	mbedtls_md_hmac_update(&mdctx, data, data_len);
-
-	mr = mbedtls_md_hmac_finish(&mdctx, out);
-	if (mr == 0) {
-		*out_len = mbedtls_md_get_size(mbedtls_md_info_from_type(md));
-	} else {
-		debug_info("mbedtls_md_hmac_finish() failed: %d", mr);
-	}
-	mbedtls_md_free(&mdctx);
-}
-#endif
-
-static void hkdf_md_extract(MD_ALGO_TYPE_T md, unsigned char* salt, unsigned int salt_len, unsigned char* input_key_material, unsigned int input_key_material_len, unsigned char* out, unsigned int* out_len)
-{
-	unsigned char empty_salt[MD_MAX_DIGEST_SIZE];
-	if (!md || !out || !out_len || !*out_len) return;
-	if (salt_len == 0) {
-		salt_len = MD_ALGO_DIGEST_SIZE(md);
-		salt = (unsigned char*)empty_salt;
-	}
-	HMAC(md, salt, salt_len, input_key_material, input_key_material_len, out, out_len);
-}
-
-static void hkdf_md_expand(MD_ALGO_TYPE_T md, unsigned char* prk, unsigned int prk_len, unsigned char* info, unsigned int info_len, unsigned char* out, unsigned int* out_len)
-{
-	if (!md || !out || !out_len || !*out_len) return;
-	unsigned int md_size = MD_ALGO_DIGEST_SIZE(md);
-	if (*out_len > 255 * md_size) {
-		*out_len = 0;
-		return;
-	}
-	int blocks_needed = (*out_len) / md_size;
-	if (((*out_len) % md_size) != 0) blocks_needed++;
-	unsigned int okm_len = 0;
-	unsigned char okm_block[MD_MAX_DIGEST_SIZE];
-	unsigned int okm_block_len = 0;
-	int i;
-	for (i = 0; i < blocks_needed; i++) {
-		unsigned int output_block_len = okm_block_len + info_len + 1;
-		unsigned char* output_block = malloc(output_block_len);
-		if (okm_block_len > 0) {
-			memcpy(output_block, okm_block, okm_block_len);
-		}
-		memcpy(output_block + okm_block_len, info, info_len);
-		output_block[okm_block_len + info_len] = (uint8_t)(i+1);
-
-		HMAC(md, prk, prk_len, output_block, output_block_len, okm_block, &okm_block_len);
-		if (okm_len < *out_len) {
-			memcpy(out + okm_len, okm_block, (okm_len + okm_block_len > *out_len) ? *out_len - okm_len : okm_block_len);
-		}
-		okm_len += okm_block_len;
-		free(output_block);
-	}
-}
-
-static void hkdf_md(MD_ALGO_TYPE_T md, unsigned char* salt, unsigned int salt_len, unsigned char* info, unsigned int info_len, unsigned char* initial_key_material, unsigned int initial_key_material_size, unsigned char* out, unsigned int *out_len)
-{
-	if (!md || !initial_key_material || !out || !out_len || !*out_len) return;
-
-	unsigned char prk[MD_MAX_DIGEST_SIZE];
-	unsigned int prk_len = MD_ALGO_DIGEST_SIZE(md);
-
-	hkdf_md_extract(md, salt, salt_len, initial_key_material, initial_key_material_size, prk, &prk_len);
-	if (prk_len > 0) {
-		hkdf_md_expand(md, prk, prk_len, info, info_len, out, out_len);
-	} else {
-		*out_len = 0;
-	}
-}
-/* }}} */
-
-/* {{{ chacha20 poly1305 encryption/decryption */
-#if defined(HAVE_OPENSSL) && defined(LIBRESSL_VERSION_NUMBER) && (LIBRESSL_VERSION_NUMBER < 0x2030200fL)
-/* {{{ From: OpenBSD's e_chacha20poly1305.c */
-/*
- * Copyright (c) 2015 Reyk Floter <reyk@openbsd.org>
- * Copyright (c) 2014, Google Inc.
- *
- * Permission to use, copy, modify, and/or distribute this software for any
- * purpose with or without fee is hereby granted, provided that the above
- * copyright notice and this permission notice appear in all copies.
- *
- * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
- * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
- * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
- * SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
- * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
- * OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
- * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
- */
-static void
-poly1305_update_with_length(poly1305_state *poly1305,
-    const unsigned char *data, size_t data_len)
-{
-	size_t j = data_len;
-	unsigned char length_bytes[8];
-	unsigned i;
-
-	for (i = 0; i < sizeof(length_bytes); i++) {
-		length_bytes[i] = j;
-		j >>= 8;
-	}
-
-	if (data != NULL)
-		CRYPTO_poly1305_update(poly1305, data, data_len);
-	CRYPTO_poly1305_update(poly1305, length_bytes, sizeof(length_bytes));
-}
-
-static void
-poly1305_update_with_pad16(poly1305_state *poly1305,
-    const unsigned char *data, size_t data_len)
-{
-	static const unsigned char zero_pad16[16];
-	size_t pad_len;
-
-	CRYPTO_poly1305_update(poly1305, data, data_len);
-
-	/* pad16() is defined in RFC 7539 2.8.1. */
-	if ((pad_len = data_len % 16) == 0)
-		return;
-
-	CRYPTO_poly1305_update(poly1305, zero_pad16, 16 - pad_len);
-}
-/* }}} */
-#endif
-
-static void chacha20_poly1305_encrypt_96(unsigned char* key, unsigned char* nonce, unsigned char* ad, size_t ad_len, unsigned char* in, size_t in_len, unsigned char* out, size_t* out_len)
-{
-#if defined(HAVE_OPENSSL)
-#if defined(LIBRESSL_VERSION_NUMBER) && (LIBRESSL_VERSION_NUMBER < 0x3050000fL)
-#if (LIBRESSL_VERSION_NUMBER >= 0x2040000fL)
-	const EVP_AEAD *aead = EVP_aead_chacha20_poly1305();
-	EVP_AEAD_CTX ctx;
-	EVP_AEAD_CTX_init(&ctx, aead, key, EVP_AEAD_key_length(aead), EVP_AEAD_DEFAULT_TAG_LENGTH, NULL);
-	EVP_AEAD_CTX_seal(&ctx, out, out_len, *out_len, nonce, 12, in, in_len, ad, ad_len);
-#else
-	unsigned char poly1305_key[32];
-	poly1305_state poly1305;
-	uint64_t ctr = (uint64_t)(nonce[0] | nonce[1] << 8 | nonce[2] << 16 | nonce[3] << 24) << 32;
-	const unsigned char* iv = nonce + 4;
-
-	memset(poly1305_key, 0, sizeof(poly1305_key));
-	CRYPTO_chacha_20(poly1305_key, poly1305_key, sizeof(poly1305_key), key, iv, ctr);
-
-	CRYPTO_poly1305_init(&poly1305, poly1305_key);
-	poly1305_update_with_pad16(&poly1305, ad, ad_len);
-	CRYPTO_chacha_20(out, in, in_len, key, iv, ctr + 1);
-	poly1305_update_with_pad16(&poly1305, out, in_len);
-	poly1305_update_with_length(&poly1305, NULL, ad_len);
-	poly1305_update_with_length(&poly1305, NULL, in_len);
-
-	CRYPTO_poly1305_finish(&poly1305, out + in_len);
-
-	*out_len = in_len + 16;
-#endif
-#elif defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x10100000L)
-	int outl = 0;
-	EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-	EVP_EncryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, key, nonce);
-	EVP_EncryptUpdate(ctx, out, &outl, in, in_len);
-	*out_len = outl;
-	outl = 0;
-	EVP_EncryptFinal_ex(ctx, out + *out_len, &outl);
-	*out_len += outl;
-	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, 16, out + *out_len);
-	EVP_CIPHER_CTX_free(ctx);
-	*out_len += 16;
-#else
-#error Please use a newer version of OpenSSL (>= 1.1.0)
-#endif
-#elif defined(HAVE_GCRYPT)
-#if defined(GCRYPT_VERSION_NUMBER) && (GCRYPT_VERSION_NUMBER >= 0x010700)
-	gcry_cipher_hd_t hd;
-	if (gcry_cipher_open(&hd, GCRY_CIPHER_CHACHA20, GCRY_CIPHER_MODE_POLY1305, 0)) {
-		debug_info("gcry_cipher_open() failed");
-		return;
-	}
-	gcry_cipher_setkey(hd, key, 32);
-	gcry_cipher_setiv(hd, nonce, 12);
-	gcry_cipher_authenticate(hd, ad, ad_len);
-	*out_len = in_len + 16;
-	if (gcry_cipher_encrypt(hd, out, *out_len, in, in_len)) {
-		*out_len = 0;
-	}
-	gcry_cipher_gettag(hd, out+in_len, 16);
-	gcry_cipher_close(hd);
-#else
-#error Please use a newer version of libgcrypt (>= 1.7.0)
-#endif
-#elif defined (HAVE_MBEDTLS)
-	mbedtls_chachapoly_context ctx;
-	mbedtls_chachapoly_init(&ctx);
-	mbedtls_chachapoly_setkey(&ctx, key);
-	if (mbedtls_chachapoly_encrypt_and_tag(&ctx, in_len, nonce, ad, ad_len, in, out, out+in_len) != 0) {
-		*out_len = 0;
-	}
-	mbedtls_chachapoly_free(&ctx);
-#else
-#error chacha20_poly1305_encrypt_96 is not implemented
-#endif
-}
-
-static void chacha20_poly1305_encrypt_64(unsigned char* key, unsigned char* nonce, unsigned char* ad, size_t ad_len, unsigned char* in, size_t in_len, unsigned char* out, size_t* out_len)
-{
-	unsigned char _nonce[12];
-	*(uint32_t*)(&_nonce[0]) = 0;
-	memcpy(&_nonce[4], nonce, 8);
-	chacha20_poly1305_encrypt_96(key, _nonce, ad, ad_len, in, in_len, out, out_len);
-}
-
-static void chacha20_poly1305_decrypt_96(unsigned char* key, unsigned char* nonce, unsigned char* ad, size_t ad_len, unsigned char* in, size_t in_len, unsigned char* out, size_t* out_len)
-{
-#if defined(HAVE_OPENSSL)
-#if defined(LIBRESSL_VERSION_NUMBER) && (LIBRESSL_VERSION_NUMBER < 0x3050000fL)
-#if (LIBRESSL_VERSION_NUMBER >= 0x2040000fL)
-	const EVP_AEAD *aead = EVP_aead_chacha20_poly1305();
-	EVP_AEAD_CTX ctx;
-	EVP_AEAD_CTX_init(&ctx, aead, key, EVP_AEAD_key_length(aead), EVP_AEAD_DEFAULT_TAG_LENGTH, NULL);
-	EVP_AEAD_CTX_open(&ctx, out, out_len, *out_len, nonce, 12, in, in_len, ad, ad_len);
-#else
-	unsigned char mac[16];
-	unsigned char poly1305_key[32];
-	poly1305_state poly1305;
-	size_t plaintext_len = in_len - 16;
-	uint64_t ctr = (uint64_t)(nonce[0] | nonce[1] << 8 | nonce[2] << 16 | nonce[3] << 24) << 32;
-	const unsigned char *iv = nonce + 4;
-
-	memset(poly1305_key, 0, sizeof(poly1305_key));
-	CRYPTO_chacha_20(poly1305_key, poly1305_key, sizeof(poly1305_key), key, iv, ctr);
-
-	CRYPTO_poly1305_init(&poly1305, poly1305_key);
-	poly1305_update_with_pad16(&poly1305, ad, ad_len);
-	poly1305_update_with_pad16(&poly1305, in, plaintext_len);
-	poly1305_update_with_length(&poly1305, NULL, ad_len);
-	poly1305_update_with_length(&poly1305, NULL, plaintext_len);
-
-	CRYPTO_poly1305_finish(&poly1305, mac);
-
-	if (memcmp(mac, in + plaintext_len, 16) != 0) {
-		*out_len = 0;
-		return;
-	}
-
-	CRYPTO_chacha_20(out, in, plaintext_len, key, iv, ctr + 1);
-	*out_len = plaintext_len;
-#endif
-#elif defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER >= 0x10100000L)
-	int outl = 0;
-	size_t plaintext_len = in_len - 16;
-	EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-	EVP_DecryptInit_ex(ctx, EVP_chacha20_poly1305(), NULL, key, nonce);
-	EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, 16, in + plaintext_len);
-	EVP_DecryptUpdate(ctx, out, &outl, in, plaintext_len);
-	*out_len = outl;
-	outl = 0;
-	if (EVP_DecryptFinal_ex(ctx, out + *out_len, &outl) == 1) {
-		*out_len += outl;
-	} else {
-		*out_len = 0;
-	}
-	EVP_CIPHER_CTX_free(ctx);
-#else
-#error Please use a newer version of OpenSSL (>= 1.1.0)
-#endif
-#elif defined(HAVE_GCRYPT)
-#if defined(GCRYPT_VERSION_NUMBER) && (GCRYPT_VERSION_NUMBER >= 0x010700)
-	gcry_cipher_hd_t hd;
-	if (gcry_cipher_open(&hd, GCRY_CIPHER_CHACHA20, GCRY_CIPHER_MODE_POLY1305, 0)) {
-		debug_info("gcry_cipher_open() failed");
-		return;
-	}
-	gcry_cipher_setkey(hd, key, 32);
-	gcry_cipher_setiv(hd, nonce, 12);
-	gcry_cipher_authenticate(hd, ad, ad_len);
-	unsigned int plaintext_len = in_len - 16;
-	gcry_cipher_decrypt(hd, out, *out_len, in, plaintext_len); 
-	if (gcry_cipher_checktag(hd, in + plaintext_len, 16) == 0) {
-		*out_len = plaintext_len;
-	} else {
-		*out_len = 0;
-	}
-	gcry_cipher_close(hd);
-#else
-#error Please use a newer version of libgcrypt (>= 1.7.0)
-#endif
-#elif defined(HAVE_MBEDTLS)
-	mbedtls_chachapoly_context ctx;
-	mbedtls_chachapoly_init(&ctx);
-	mbedtls_chachapoly_setkey(&ctx, key);
-	unsigned int plaintext_len = in_len - 16;
-	if (mbedtls_chachapoly_auth_decrypt(&ctx, plaintext_len, nonce, ad, ad_len, in + plaintext_len, in, out) == 0) {
-		*out_len = plaintext_len;
-	} else {
-		*out_len = 0;
-	}
-	mbedtls_chachapoly_free(&ctx);
-#else
-#error chacha20_poly1305_decrypt_96 is not implemented
-#endif
-}
-
-static void chacha20_poly1305_decrypt_64(unsigned char* key, unsigned char* nonce, unsigned char* ad, size_t ad_len, unsigned char* in, size_t in_len, unsigned char* out, size_t* out_len)
-{
-	unsigned char _nonce[12];
-	*(uint32_t*)(&_nonce[0]) = 0;
-	memcpy(&_nonce[4], nonce, 8);
-	chacha20_poly1305_decrypt_96(key, _nonce, ad, ad_len, in, in_len, out, out_len);
-}
 /* }}} */
 
 #define PAIRING_ERROR(x) \
@@ -608,7 +229,10 @@ lockdownd_error_t lockdownd_cu_pairing_create(lockdownd_client_t client, lockdow
 			// HKDF with above computed key (SRP_compute_key) + Pair-Setup-Encrypt-Salt + Pair-Setup-Encrypt-Info
 			// result used as key for chacha20-poly1305
 			unsigned int setup_encryption_key_len = sizeof(setup_encryption_key);
-			hkdf_md(MD_ALGO_SHA512, (unsigned char*)PAIR_SETUP_ENCRYPT_SALT, sizeof(PAIR_SETUP_ENCRYPT_SALT)-1, (unsigned char*)PAIR_SETUP_ENCRYPT_INFO, sizeof(PAIR_SETUP_ENCRYPT_INFO)-1, (unsigned char*)thekey->data, thekey->length, setup_encryption_key, &setup_encryption_key_len);
+			if (crypto_hkdf_sha512((const uint8_t *)thekey->data, thekey->length, (const uint8_t *)PAIR_SETUP_ENCRYPT_SALT, sizeof(PAIR_SETUP_ENCRYPT_SALT)-1, (const uint8_t *)PAIR_SETUP_ENCRYPT_INFO, sizeof(PAIR_SETUP_ENCRYPT_INFO)-1, setup_encryption_key, setup_encryption_key_len)) {
+				ret = LOCKDOWN_E_PAIRING_FAILED;
+				break;
+			}
 
 			unsigned char ed25519_pubkey[32];
 			unsigned char ed25519_privkey[64];
@@ -621,7 +245,11 @@ lockdownd_error_t lockdownd_cu_pairing_create(lockdownd_client_t client, lockdow
 			unsigned char* signbuf = malloc(signbuf_len);
 			unsigned int hkdf_len = 32;
 			// HKDF with above computed key (SRP_compute_key) + Pair-Setup-Controller-Sign-Salt + Pair-Setup-Controller-Sign-Info
-			hkdf_md(MD_ALGO_SHA512, (unsigned char*)PAIR_SETUP_CONTROLLER_SIGN_SALT, sizeof(PAIR_SETUP_CONTROLLER_SIGN_SALT)-1, (unsigned char*)PAIR_SETUP_CONTROLLER_SIGN_INFO, sizeof(PAIR_SETUP_CONTROLLER_SIGN_INFO)-1, (unsigned char*)thekey->data, thekey->length, signbuf, &hkdf_len);
+			if (!signbuf || crypto_hkdf_sha512((const uint8_t *)thekey->data, thekey->length, (const uint8_t *)PAIR_SETUP_CONTROLLER_SIGN_SALT, sizeof(PAIR_SETUP_CONTROLLER_SIGN_SALT)-1, (const uint8_t *)PAIR_SETUP_CONTROLLER_SIGN_INFO, sizeof(PAIR_SETUP_CONTROLLER_SIGN_INFO)-1, signbuf, hkdf_len)) {
+				free(signbuf);
+				ret = LOCKDOWN_E_PAIRING_FAILED;
+				break;
+			}
 
 			memcpy(signbuf + 32, pairing_uuid, pairing_uuid_len);
 			memcpy(signbuf + 32 + pairing_uuid_len, ed25519_pubkey, 32);
@@ -696,12 +324,19 @@ lockdownd_error_t lockdownd_cu_pairing_create(lockdownd_client_t client, lockdow
 			tlv_buf_append(tlvbuf, 0x11, olen, odata);
 			free(odata);
 
-			size_t encrypted_len = tlvbuf->length + 16;
-			unsigned char* encrypted_buf = (unsigned char*)malloc(encrypted_len);
-
-			chacha20_poly1305_encrypt_64(setup_encryption_key, (unsigned char*)"PS-Msg05", NULL, 0, tlvbuf->data, tlvbuf->length, encrypted_buf, &encrypted_len);
-
+			size_t encrypted_capacity = tlvbuf->length + 16;
+			unsigned char* encrypted_buf = (unsigned char*)malloc(encrypted_capacity);
+			size_t encrypted_len = 0;
+			int encrypt_result = encrypted_buf ? crypto_chacha20_poly1305_encrypt_64(
+				setup_encryption_key, (const uint8_t*)"PS-Msg05", NULL, 0,
+				tlvbuf->data, tlvbuf->length, encrypted_buf, encrypted_capacity, &encrypted_len) : -1;
 			tlv_buf_free(tlvbuf);
+			if (encrypt_result) {
+				free(encrypted_buf);
+				PAIRING_ERROR("[SRP] Failed to encrypt host info");
+				ret = LOCKDOWN_E_PAIRING_FAILED;
+				break;
+			}
 
 			tlv_buf_append(tlv, 0x05, encrypted_len, encrypted_buf);
 			free(encrypted_buf);
@@ -870,11 +505,25 @@ debug_buffer(data, data_len);
 				ret = LOCKDOWN_E_PAIRING_FAILED;
 				break;
 			}
-			size_t plain_len = enc_len-16;
-			unsigned char* plain_buf = malloc(plain_len);
-			chacha20_poly1305_decrypt_64(setup_encryption_key, (unsigned char*)"PS-Msg06", NULL, 0, encrypted_buf, enc_len, plain_buf, &plain_len);
+			if (enc_len < 16) {
+				free(encrypted_buf);
+				ret = LOCKDOWN_E_PAIRING_FAILED;
+				break;
+			}
+			size_t plain_capacity = enc_len - 16;
+			unsigned char* plain_buf = malloc(plain_capacity ? plain_capacity : 1);
+			size_t plain_len = 0;
+			int decrypt_result = plain_buf ? crypto_chacha20_poly1305_decrypt_64(
+				setup_encryption_key, (const uint8_t*)"PS-Msg06", NULL, 0,
+				encrypted_buf, enc_len, plain_buf, plain_capacity, &plain_len) : -1;
 			free(encrypted_buf);
-			
+			if (decrypt_result) {
+				free(plain_buf);
+				PAIRING_ERROR("[SRP] Failed to authenticate device info");
+				ret = LOCKDOWN_E_PAIRING_FAILED;
+				break;
+			}
+
 			unsigned char* dev_info = NULL;
 			unsigned int dev_info_len = 0;
 			int res = tlv_data_copy_data(plain_buf, plain_len, 0x11, (void**)&dev_info, &dev_info_len);
@@ -952,21 +601,24 @@ lockdownd_error_t lockdownd_cu_send_request_and_get_reply(lockdownd_client_t cli
 	unsigned int cu_write_key_len = sizeof(cu_write_key);
 	static const char WRITE_KEY_SALT_MDLD[] = "WriteKeySaltMDLD";
 	static const char WRITE_KEY_INFO_MDLD[] = "WriteKeyInfoMDLD";
-	hkdf_md(MD_ALGO_SHA512, (unsigned char*)WRITE_KEY_SALT_MDLD, sizeof(WRITE_KEY_SALT_MDLD)-1, (unsigned char*)WRITE_KEY_INFO_MDLD, sizeof(WRITE_KEY_INFO_MDLD)-1, client->cu_key, client->cu_key_len, cu_write_key, &cu_write_key_len);
+	if (crypto_hkdf_sha512(client->cu_key, client->cu_key_len, (const uint8_t *)WRITE_KEY_SALT_MDLD, sizeof(WRITE_KEY_SALT_MDLD)-1, (const uint8_t *)WRITE_KEY_INFO_MDLD, sizeof(WRITE_KEY_INFO_MDLD)-1, cu_write_key, cu_write_key_len))
+		return LOCKDOWN_E_UNKNOWN_ERROR;
 
 	unsigned char cu_read_key[32];
 	unsigned int cu_read_key_len = sizeof(cu_write_key);
 	static const char READ_KEY_SALT_MDLD[] = "ReadKeySaltMDLD";
 	static const char READ_KEY_INFO_MDLD[] = "ReadKeyInfoMDLD";
-	hkdf_md(MD_ALGO_SHA512, (unsigned char*)READ_KEY_SALT_MDLD, sizeof(READ_KEY_SALT_MDLD)-1, (unsigned char*)READ_KEY_INFO_MDLD, sizeof(READ_KEY_INFO_MDLD)-1, client->cu_key, client->cu_key_len, cu_read_key, &cu_read_key_len);
+	if (crypto_hkdf_sha512(client->cu_key, client->cu_key_len, (const uint8_t *)READ_KEY_SALT_MDLD, sizeof(READ_KEY_SALT_MDLD)-1, (const uint8_t *)READ_KEY_INFO_MDLD, sizeof(READ_KEY_INFO_MDLD)-1, cu_read_key, cu_read_key_len))
+		return LOCKDOWN_E_UNKNOWN_ERROR;
 
 	// Starting with iOS/tvOS 11.2 and WatchOS 4.2, this nonce is random and sent along with the request. Before, the request doesn't have a nonce and it uses hardcoded nonce "sendone01234".
-	unsigned char cu_nonce[] = "sendone01234"; // guaranteed to be random by fair dice troll
+	unsigned char cu_nonce[12];
+	memcpy(cu_nonce, "sendone01234", sizeof(cu_nonce));
         if (client->device->version >= IDEVICE_DEVICE_VERSION(11,2,0)) {
 #if defined(HAVE_OPENSSL)
-		RAND_bytes(cu_nonce, sizeof(cu_nonce)-1);
+		RAND_bytes(cu_nonce, sizeof(cu_nonce));
 #elif defined(HAVE_GCRYPT)
-		gcry_create_nonce(cu_nonce, sizeof(cu_nonce)-1);
+		gcry_create_nonce(cu_nonce, sizeof(cu_nonce));
 #endif
 	}
 
@@ -978,11 +630,18 @@ lockdownd_error_t lockdownd_cu_send_request_and_get_reply(lockdownd_client_t cli
 	plist_to_bin(request_payload, &bin, &bin_len);
 
 	/* encrypt request */
-	size_t encrypted_len = bin_len + 16;
-	unsigned char* encrypted_buf = malloc(encrypted_len);
-	chacha20_poly1305_encrypt_96(cu_write_key, cu_nonce, NULL, 0, (unsigned char*)bin, bin_len, encrypted_buf, &encrypted_len);
+	size_t encrypted_capacity = (size_t)bin_len + 16;
+	unsigned char* encrypted_buf = malloc(encrypted_capacity);
+	size_t encrypted_len = 0;
+	int encrypt_result = encrypted_buf ? crypto_chacha20_poly1305_encrypt_96(
+		cu_write_key, cu_nonce, NULL, 0, (const uint8_t*)bin, bin_len,
+		encrypted_buf, encrypted_capacity, &encrypted_len) : -1;
 	free(bin);
 	bin = NULL;
+	if (encrypt_result) {
+		free(encrypted_buf);
+		return LOCKDOWN_E_UNKNOWN_ERROR;
+	}
 
 	plist_t dict = plist_new_dict();
 	plist_dict_set_item(dict,"Request", plist_new_string(request));
@@ -1020,6 +679,10 @@ lockdownd_error_t lockdownd_cu_send_request_and_get_reply(lockdownd_client_t cli
 
 	uint64_t dl = 0;
 	const char* dt = plist_get_data_ptr(blob, &dl);
+	if (!dt || dl < 16 || dl > SIZE_MAX) {
+		plist_free(dict);
+		return LOCKDOWN_E_DICT_ERROR;
+	}
 
 	/* see if we have a nonce */
 	blob = plist_dict_get_item(dict, "Nonce");
@@ -1027,14 +690,25 @@ lockdownd_error_t lockdownd_cu_send_request_and_get_reply(lockdownd_client_t cli
 	if (blob) {
 		uint64_t rl = 0;
 		rnonce = (const unsigned char*)plist_get_data_ptr(blob, &rl);
+		if (!rnonce || rl != 12) {
+			plist_free(dict);
+			return LOCKDOWN_E_DICT_ERROR;
+		}
 	}
 
 	/* decrypt payload */
-	size_t decrypted_len = dl-16;
-	unsigned char* decrypted = malloc(decrypted_len);
-	chacha20_poly1305_decrypt_96(cu_read_key, (unsigned char*)rnonce, NULL, 0, (unsigned char*)dt, dl, decrypted, &decrypted_len);
+	size_t decrypted_capacity = (size_t)dl - 16;
+	unsigned char* decrypted = malloc(decrypted_capacity ? decrypted_capacity : 1);
+	size_t decrypted_len = 0;
+	int decrypt_result = decrypted ? crypto_chacha20_poly1305_decrypt_96(
+		cu_read_key, rnonce, NULL, 0, (const uint8_t*)dt, (size_t)dl,
+		decrypted, decrypted_capacity, &decrypted_len) : -1;
 	plist_free(dict);
 	dict = NULL;
+	if (decrypt_result) {
+		free(decrypted);
+		return LOCKDOWN_E_INVALID_RESPONSE;
+	}
 
 	plist_from_memory((const char*)decrypted, decrypted_len, &dict, NULL);
 	if (!dict) {
@@ -1117,6 +791,10 @@ lockdownd_error_t lockdownd_pair_cu(lockdownd_client_t client)
 	if (ret != LOCKDOWN_E_SUCCESS) {
 		return ret;
 	}
+	if (!wifi_mac || plist_get_node_type(wifi_mac) != PLIST_STRING) {
+		plist_free(wifi_mac);
+		return LOCKDOWN_E_MISSING_VALUE;
+	}
 
 	plist_t pubkey = NULL;
 	ret = lockdownd_get_value_cu(client, NULL, "DevicePublicKey", &pubkey);
@@ -1124,6 +802,11 @@ lockdownd_error_t lockdownd_pair_cu(lockdownd_client_t client)
 		plist_free(wifi_mac);
 		return ret;
 	}	
+	if (!pubkey || plist_get_node_type(pubkey) != PLIST_DATA) {
+		plist_free(pubkey);
+		plist_free(wifi_mac);
+		return LOCKDOWN_E_MISSING_VALUE;
+	}
 
 	key_data_t public_key = { NULL, 0 };
 	uint64_t data_len = 0;
