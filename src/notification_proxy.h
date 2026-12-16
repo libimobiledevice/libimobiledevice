@@ -29,7 +29,12 @@
 
 struct np_client_private {
 	property_list_service_client_t parent;
-	mutex_t mutex;
+	mutex_t mutex; /* protects the fields below */
+	cond_t cond_client; /* signaled when the connection becomes free */
+	cond_t cond_notifier; /* signaled when the connection is free and nobody else waits */
+	int busy; /* connection is in use */
+	int waiters; /* threads other than the notifier waiting for the connection */
+	int stop; /* asks the notifier to terminate */
 	THREAD_T notifier;
 };
 

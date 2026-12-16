@@ -46,6 +46,28 @@ static void np_lock(np_client_t client)
 {
 	debug_info("Locked");
 	mutex_lock(&client->mutex);
+	client->waiters++;
+	while (client->busy) {
+		cond_wait(&client->cond_client, &client->mutex);
+	}
+	client->waiters--;
+	client->busy = 1;
+	mutex_unlock(&client->mutex);
+}
+
+/**
+ * Like np_lock, but yields to any other thread waiting for the client. The
+ * notifier holds the connection while waiting for data and would otherwise
+ * be able to re-acquire it before waiting threads get to run.
+ */
+static void np_lock_notifier(np_client_t client)
+{
+	mutex_lock(&client->mutex);
+	while (client->busy || client->waiters > 0) {
+		cond_wait(&client->cond_notifier, &client->mutex);
+	}
+	client->busy = 1;
+	mutex_unlock(&client->mutex);
 }
 
 /**
@@ -56,6 +78,13 @@ static void np_lock(np_client_t client)
 static void np_unlock(np_client_t client)
 {
 	debug_info("Unlocked");
+	mutex_lock(&client->mutex);
+	client->busy = 0;
+	if (client->waiters > 0) {
+		cond_signal(&client->cond_client);
+	} else {
+		cond_signal(&client->cond_notifier);
+	}
 	mutex_unlock(&client->mutex);
 }
 
@@ -97,6 +126,11 @@ np_error_t np_client_new(idevice_t device, lockdownd_service_descriptor_t servic
 	client_loc->parent = plistclient;
 
 	mutex_init(&client_loc->mutex);
+	cond_init(&client_loc->cond_client);
+	cond_init(&client_loc->cond_notifier);
+	client_loc->busy = 0;
+	client_loc->waiters = 0;
+	client_loc->stop = 0;
 	client_loc->notifier = THREAD_T_NULL;
 
 	*client = client_loc;
@@ -120,15 +154,18 @@ np_error_t np_client_free(np_client_t client)
 
 	dict = plist_new_dict();
 	plist_dict_set_item(dict,"Command", plist_new_string("Shutdown"));
+	np_lock(client);
 	property_list_service_send_xml_plist(client->parent, dict);
+	/* notifies the client->notifier thread that it should terminate */
+	client->stop = 1;
+	np_unlock(client);
 	plist_free(dict);
 
 	parent = client->parent;
-	/* notifies the client->notifier thread that it should terminate */
-	client->parent = NULL;
 
 	if (client->notifier) {
 		debug_info("joining np callback");
+		/* the join must not happen while holding the mutex, the notifier needs it */
 		thread_join(client->notifier);
 		thread_free(client->notifier);
 		client->notifier = THREAD_T_NULL;
@@ -158,6 +195,8 @@ np_error_t np_client_free(np_client_t client)
 
 	property_list_service_client_free(parent);
 
+	cond_destroy(&client->cond_client);
+	cond_destroy(&client->cond_notifier);
 	mutex_destroy(&client->mutex);
 	free(client);
 
@@ -259,7 +298,11 @@ static int np_get_notification(np_client_t client, char **notification)
 	if (!client || !client->parent || *notification)
 		return -1;
 
-	np_lock(client);
+	np_lock_notifier(client);
+	if (client->stop) {
+		np_unlock(client);
+		return -3;
+	}
 
 	property_list_service_error_t perr = property_list_service_receive_plist_with_timeout(client->parent, &dict, 500);
 	if (perr == PROPERTY_LIST_SERVICE_E_RECEIVE_TIMEOUT) {
@@ -323,8 +366,12 @@ void* np_notifier( void* arg )
 	if (!npt) return NULL;
 
 	debug_info("starting callback.");
-	while (npt->client->parent) {
-		if (np_get_notification(npt->client, &notification) < 0) {
+	while (1) {
+		int res = np_get_notification(npt->client, &notification);
+		if (res == -3) {
+			break;
+		}
+		if (res < 0) {
 			npt->cbfunc("", npt->user_data);
 			break;
 		}
@@ -348,15 +395,16 @@ np_error_t np_set_notify_callback( np_client_t client, np_notify_cb_t notify_cb,
 
 	np_error_t res = NP_E_UNKNOWN_ERROR;
 
-	np_lock(client);
 	if (client->notifier) {
 		debug_info("callback already set, removing");
-		property_list_service_client_t parent = client->parent;
-		client->parent = NULL;
+		np_lock(client);
+		client->stop = 1;
+		np_unlock(client);
+		/* the join must not happen while holding the mutex, the notifier needs it */
 		thread_join(client->notifier);
 		thread_free(client->notifier);
 		client->notifier = THREAD_T_NULL;
-		client->parent = parent;
+		client->stop = 0;
 	}
 
 	if (notify_cb) {
@@ -368,12 +416,14 @@ np_error_t np_set_notify_callback( np_client_t client, np_notify_cb_t notify_cb,
 
 			if (thread_new(&client->notifier, np_notifier, npt) == 0) {
 				res = NP_E_SUCCESS;
+			} else {
+				free(npt);
 			}
 		}
 	} else {
 		debug_info("no callback set");
+		res = NP_E_SUCCESS;
 	}
-	np_unlock(client);
 
 	return res;
 }
