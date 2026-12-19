@@ -547,76 +547,86 @@ static void ostrace_syslog_callback(const void* buf, size_t len, void* user_data
 	}
 }
 
-#define ESCAPE_JSON_BUFFER_INITIAL 256
-#define ESCAPE_JSON_BUFFER_INCREMENT 64
-
 static char *escape_json_buffer = NULL;
 static size_t escape_json_buffer_size = 0;
 
-// Taken from json_object.c of the json-c project - https://github.com/json-c/json-c/
-const char *json_hex_chars = "0123456789ABCDEF";
+static const char *json_hex_chars = "0123456789ABCDEF";
 
-static char *escape_json(const char *input_buffer) {
-	size_t input_length = strlen(input_buffer);
+/* length of the valid UTF-8 sequence at s (limited to avail bytes), or 0 if invalid */
+static size_t utf8_sequence_length(const unsigned char *s, size_t avail)
+{
+	size_t len;
+	if (s[0] < 0x80) return 1;
+	if (s[0] >= 0xC2 && s[0] <= 0xDF) len = 2;
+	else if (s[0] >= 0xE0 && s[0] <= 0xEF) len = 3;
+	else if (s[0] >= 0xF0 && s[0] <= 0xF4) len = 4;
+	else return 0;
+	if (avail < len) return 0;
+	for (size_t i = 1; i < len; i++) {
+		if ((s[i] & 0xC0) != 0x80) return 0;
+	}
+	if (s[0] == 0xE0 && s[1] < 0xA0) return 0;
+	if (s[0] == 0xED && s[1] > 0x9F) return 0;
+	if (s[0] == 0xF0 && s[1] < 0x90) return 0;
+	if (s[0] == 0xF4 && s[1] > 0x8F) return 0;
+	return len;
+}
 
-	size_t output_buffer_offset = 0;
+/* Escapes input for use inside a JSON string. Invalid UTF-8 is replaced by U+FFFD.
+ * The returned buffer is reused by the next call. */
+static char *escape_json(const char *input_buffer)
+{
+	const unsigned char *in = (const unsigned char *)(input_buffer ? input_buffer : "");
+	size_t input_length = strlen((const char *)in);
+	size_t pos = 0;
 
-	for (size_t input_offset = 0; input_offset < input_length; input_offset++) {
-		if (escape_json_buffer == NULL) {
-			// If we don't have a buffer, create one
-			escape_json_buffer_size = ESCAPE_JSON_BUFFER_INITIAL;
-			escape_json_buffer = (char *)malloc(ESCAPE_JSON_BUFFER_INITIAL);
-		} else if ((escape_json_buffer_size - output_buffer_offset) < 7) {
-			// We have a buffer, but we have less than 7 characters left, bump the buffer size, as the next one could be a unicode escape
-			escape_json_buffer_size += ESCAPE_JSON_BUFFER_INCREMENT;
-			escape_json_buffer = (char *)realloc(escape_json_buffer, escape_json_buffer_size);
+	/* worst case: every input byte becomes a 6 byte escape */
+	size_t needed = input_length * 6 + 1;
+	if (needed > escape_json_buffer_size) {
+		char *tmp = (char *)realloc(escape_json_buffer, needed);
+		if (!tmp) {
+			return (char *)"";
 		}
-
-		char current = input_buffer[input_offset];
-		switch (current) {
-      case '"':
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				escape_json_buffer[output_buffer_offset++] = '"';
-				break;
-      case '\\':
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				break;
-      case '\b':
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				escape_json_buffer[output_buffer_offset++] = 'b';
-				break;
-      case '\f':
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				escape_json_buffer[output_buffer_offset++] = 'f';
-				break;
-      case '\n':
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				escape_json_buffer[output_buffer_offset++] = 'n';
-				break;
-      case '\r':
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				escape_json_buffer[output_buffer_offset++] = 'r';
-				break;
-			case '\t':
-				escape_json_buffer[output_buffer_offset++] = '\\';
-				escape_json_buffer[output_buffer_offset++] = 't';
-				break;
-			default:
-				if ('\x00' <= current && current <= '\x1f') {
-					escape_json_buffer[output_buffer_offset++] = '\\';
-					escape_json_buffer[output_buffer_offset++] = 'u';
-					escape_json_buffer[output_buffer_offset++] = '0';
-					escape_json_buffer[output_buffer_offset++] = '0';
-					escape_json_buffer[output_buffer_offset++] = json_hex_chars[current >> 4];
-					escape_json_buffer[output_buffer_offset++] = json_hex_chars[current & 0xf];
-				} else {
-					escape_json_buffer[output_buffer_offset++] = current;
-				}
-		}
+		escape_json_buffer = tmp;
+		escape_json_buffer_size = needed;
 	}
 
-	escape_json_buffer[output_buffer_offset] = 0;
+	for (size_t i = 0; i < input_length; ) {
+		unsigned char c = in[i];
+		if (c >= 0x80) {
+			size_t n = utf8_sequence_length(in + i, input_length - i);
+			if (n == 0) {
+				memcpy(escape_json_buffer + pos, "\\ufffd", 6);
+				pos += 6;
+				i++;
+			} else {
+				memcpy(escape_json_buffer + pos, in + i, n);
+				pos += n;
+				i += n;
+			}
+			continue;
+		}
+		i++;
+		switch (c) {
+		case '"':  escape_json_buffer[pos++] = '\\'; escape_json_buffer[pos++] = '"'; break;
+		case '\\': escape_json_buffer[pos++] = '\\'; escape_json_buffer[pos++] = '\\'; break;
+		case '\b': escape_json_buffer[pos++] = '\\'; escape_json_buffer[pos++] = 'b'; break;
+		case '\f': escape_json_buffer[pos++] = '\\'; escape_json_buffer[pos++] = 'f'; break;
+		case '\n': escape_json_buffer[pos++] = '\\'; escape_json_buffer[pos++] = 'n'; break;
+		case '\r': escape_json_buffer[pos++] = '\\'; escape_json_buffer[pos++] = 'r'; break;
+		case '\t': escape_json_buffer[pos++] = '\\'; escape_json_buffer[pos++] = 't'; break;
+		default:
+			if (c < 0x20 || c == 0x7f) {
+				memcpy(escape_json_buffer + pos, "\\u00", 4);
+				pos += 4;
+				escape_json_buffer[pos++] = json_hex_chars[c >> 4];
+				escape_json_buffer[pos++] = json_hex_chars[c & 0xf];
+			} else {
+				escape_json_buffer[pos++] = (char)c;
+			}
+		}
+	}
+	escape_json_buffer[pos] = '\0';
 	return escape_json_buffer;
 }
 
@@ -669,6 +679,7 @@ static void ostrace_ndjson_callback(const void* buf, size_t len, void* user_data
 			break;
 		case 0x11:
 			level_str = "Fault";
+			break;
 		default:
 			break;
 	}
@@ -686,13 +697,13 @@ static void ostrace_ndjson_callback(const void* buf, size_t len, void* user_data
 #endif
 
 	// This builds a timestamp that is equivalent to what the ndjson log stream code generates
-	strftime(prefixdatebuf, 19, "%Y-%m-%d %H:%M:%S", tp);
-	strftime(suffixdatebuf, 5, "%z", tp);
-	snprintf(datebuf, 32, "%s.%06u%s", prefixdatebuf, trace_hdr->time_usec, suffixdatebuf);
+	strftime(prefixdatebuf, sizeof(prefixdatebuf), "%Y-%m-%d %H:%M:%S", tp);
+	strftime(suffixdatebuf, sizeof(suffixdatebuf), "%z", tp);
+	snprintf(datebuf, sizeof(datebuf), "%s.%06u%s", prefixdatebuf, trace_hdr->time_usec, suffixdatebuf);
 
 	cprintf("{");
 	cprintf("\"timestamp\":\"%s\"", datebuf);
-	cprintf(",\"machTimestamp\":%ld", trace_hdr->timestamp);
+	cprintf(",\"machTimestamp\":%llu", (unsigned long long)trace_hdr->timestamp);
 	cprintf(",\"processImageUUID\":\"");
 	for (int i = 0; i < 16; i++) {
 		unsigned char current = trace_hdr->imageuuid[i];
@@ -1066,6 +1077,7 @@ static void print_usage(int argc, char **argv, int is_error)
 		"  -v, --version         prints version information\n"
 		"  --no-colors           disable colored output\n"
 		"  -o, --output FILE     write to FILE instead of stdout\n"
+		"                        (existing FILE will be overwritten)\n"
 		"  -s, --style STYLE     change the output style when using ostrace\n"
 		"                        (where STYLE is either default or ndjson)\n"
 		"  --colors              force writing colored output, e.g. for --output\n"
@@ -1298,8 +1310,8 @@ int main(int argc, char *argv[])
 				return 2;
 			} else {
 				if (strcmp(optarg, "ndjson") == 0) {
-				  style_ndjson = 1;
-				  term_colors_set_enabled(0);
+				style_ndjson = 1;
+				term_colors_set_enabled(0);
 				} else {
 					style_ndjson = 0;
 				}

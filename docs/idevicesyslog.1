@@ -36,6 +36,9 @@ disable colored output
 Write to FILE instead of stdout. This will disable writing colored output, but can be re-enabled with \f[B]\-\-colors\f[].
 If FILE already exists, it will be overwritten without warning.
 .TP
+.B \-s, \-\-style STYLE
+Change the output style when the os_trace_relay service is used. STYLE is either \f[B]default\f[] or \f[B]ndjson\f[]. The ndjson style prints one JSON object per line, similar to the output of \f[B]log stream \-\-style ndjson\f[] on macOS, without colors and without the connected/disconnected messages.
+.TP
 .B \-\-colors
 Force writing colored output, e.g. when using \f[B]\-\-output\f[].
 .TP
