@@ -731,7 +731,7 @@ static void ostrace_ndjson_callback(const void* buf, size_t len, void* user_data
 	}
 }
 
-static plist_t get_pid_list()
+static plist_t get_pid_list(void)
 {
 	plist_t list = NULL;
 	ostrace_client_t ostrace_tmp = NULL;

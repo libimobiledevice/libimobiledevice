@@ -63,7 +63,7 @@ static void on_signal(int sig)
 	quit_flag++;
 }
 
-static int cancel_receive()
+static int cancel_receive(void)
 {
 	return quit_flag;
 }

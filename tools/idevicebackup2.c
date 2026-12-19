@@ -325,7 +325,7 @@ static int rmdir_recursive(const char* path)
 	return res;
 }
 
-static char* get_uuid()
+static char* get_uuid(void)
 {
 	const char *chars = "ABCDEF0123456789";
 	int i = 0;
