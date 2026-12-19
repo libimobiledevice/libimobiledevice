@@ -43,7 +43,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <sys/time.h>
-#include <conio.h>
+#include <io.h>
+#define isatty _isatty
 #define sleep(x) Sleep(x*1000)
 #define S_IFMT          0170000         /* [XSI] type of file mask */
 #define S_IFIFO         0010000         /* [XSI] named pipe (fifo) */
@@ -58,7 +59,6 @@
 #define S_ISSOCK(m)     (((m) & S_IFMT) == S_IFSOCK)    /* socket */
 #else
 #include <sys/time.h>
-#include <termios.h>
 #endif
 
 #ifdef HAVE_READLINE
@@ -92,6 +92,9 @@ static int use_network = 0;
 static idevice_subscription_context_t context = NULL;
 static char* curdir = NULL;
 static size_t curdir_len = 0;
+/* 1 if stdin and stdout are terminals, 0 if used from a script or pipe */
+static int interactive = 0;
+static int stop_requested = 0;
 
 static int file_exists(const char* path)
 {
@@ -139,48 +142,29 @@ static void print_usage(int argc, char **argv, int is_error)
 	);
 }
 
-#ifndef HAVE_READLINE
-#ifdef _WIN32
-#define BS_CC '\b'
-#define getch _getch
-#else
-#define BS_CC 0x7f
-#define getch getchar
-#endif
 static void get_input(char *buf, int maxlen)
 {
 	int len = 0;
 	int c;
 
-	while ((c = getch())) {
+	while ((c = getchar()) != EOF) {
 		if ((c == '\r') || (c == '\n')) {
 			break;
 		}
-		if (isprint(c)) {
-			if (len < maxlen-1) {
-				buf[len++] = c;
-#ifdef _WIN32
-				fputc(c, stdout);
-#endif
-			}
-		} else if (c == BS_CC) {
-			if (len > 0) {
-				fputs("\b \b", stdout);
-				len--;
-			} else {
-				fputc(0x07, stdout);
-			}
+		if (len < maxlen-1) {
+			buf[len++] = c;
 		}
 	}
 	buf[len] = 0;
+	if (c == EOF) {
+		/* no more input, exit after processing what we got */
+		stop_requested++;
+	}
 }
-#endif
 
 #define OPT_DOCUMENTS 1
 #define OPT_CONTAINER 2
 #define OPT_ROOT 3
-
-int stop_requested = 0;
 
 static void handle_signal(int sig)
 {
@@ -637,25 +621,19 @@ static void handle_link(afc_client_t afc, int argc, char** argv)
 
 static int ask_yesno(const char* prompt)
 {
-	int ret = 0;
 #ifdef HAVE_READLINE
-	char* result = readline(prompt);
-	if (result && result[0] == 'y') {
-		ret = 1;
+	if (interactive) {
+		char* result = readline(prompt);
+		int ret = (result && result[0] == 'y');
+		free(result);
+		return ret;
 	}
-#else
+#endif
 	char cmdbuf[2] = {0, };
 	printf("%s", prompt);
 	fflush(stdout);
 	get_input(cmdbuf, sizeof(cmdbuf));
-	if (cmdbuf[0] == 'y') {
-		ret = 1;
-	}
-#endif
-#ifdef HAVE_READLINE
-	free(result);
-#endif
-	return ret;
+	return (cmdbuf[0] == 'y');
 }
 
 static void handle_remove(afc_client_t afc, int argc, char** argv)
@@ -1388,24 +1366,35 @@ static void start_cmdline(afc_client_t afc)
 			plen = plim;
 		}
 		snprintf(prompt, 128, FG_BLACK BG_LIGHT_GRAY "afc:" COLOR_RESET FG_BRIGHT_YELLOW BG_BLUE "%.*s" COLOR_RESET " > ", plen, ppath);
+		char *cmd = NULL;
 #ifdef HAVE_READLINE
-		char* cmd = readline(prompt);
-		if (!cmd || !*cmd) {
-			free(cmd);
-			continue;
+		if (interactive) {
+			cmd = readline(prompt);
+			if (!cmd) {
+				/* EOF (Ctrl-D) */
+				printf("\n");
+				break;
+			}
+			if (*cmd) {
+				add_history(cmd);
+			}
+		} else
+#endif
+		{
+			char cmdbuf[4096];
+			if (interactive) {
+				printf("%s", prompt);
+				fflush(stdout);
+			}
+			get_input(cmdbuf, sizeof(cmdbuf));
+			cmd = strdup(cmdbuf);
 		}
-		add_history(cmd);
+		if (!cmd) {
+			break;
+		}
 		parse_cmdline(&argc, &argv, cmd);
-#else
-		char cmdbuf[4096];
-		printf("%s", prompt);
-		fflush(stdout);
-		get_input(cmdbuf, sizeof(cmdbuf));
-		parse_cmdline(&argc, &argv, cmdbuf);
-#endif
-#ifdef HAVE_READLINE
 		free(cmd);
-#endif
+
 		/* process arguments */
 		if (argv && argv[0]) {
 			if (process_args(afc, argc, argv) < 0) {
@@ -1451,6 +1440,8 @@ int main(int argc, char** argv)
 	const char* service_name = AFC_SERVICE_NAME;
 	int use_container = 0;
 	int use_root = 0;
+
+	interactive = isatty(fileno(stdin)) && isatty(fileno(stdout));
 
 	int c = 0;
 	const struct option longopts[] = {
