@@ -246,6 +246,31 @@ LIBIMOBILEDEVICE_API afc_error_t afc_file_lock(afc_client_t client, uint64_t han
 LIBIMOBILEDEVICE_API afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint32_t length, uint32_t *bytes_read);
 
 /**
+ * Attempts to read the given number of bytes from the given file, starting
+ * at the given offset, without using or changing the file position.
+ *
+ * This is the AFC equivalent of pread(): the offset is sent with the request,
+ * so the read is a single atomic operation on the device. Unlike a call to
+ * afc_file_seek() followed by afc_file_read(), it is safe to use from several
+ * threads sharing the same file handle.
+ *
+ * @note This uses AFC_OP_FILE_READ_OFFSET, which older devices may not
+ *    support. In that case the device answers with AFC_E_UNKNOWN_PACKET_TYPE
+ *    or AFC_E_OP_NOT_SUPPORTED, and callers should fall back to
+ *    afc_file_seek() + afc_file_read() (serialized by the caller).
+ *
+ * @param client The relevant AFC client
+ * @param handle File handle of a previously opened file
+ * @param offset The file offset to start reading from
+ * @param data The pointer to the memory region to store the read data
+ * @param length The number of bytes to read
+ * @param bytes_read The number of bytes actually read.
+ *
+ * @return AFC_E_SUCCESS on success or an AFC_E_* error value.
+ */
+LIBIMOBILEDEVICE_API afc_error_t afc_file_read_with_offset(afc_client_t client, uint64_t handle, uint64_t offset, char *data, uint32_t length, uint32_t *bytes_read);
+
+/**
  * Writes a given number of bytes to a file.
  *
  * @param client The client to use to write to the file.

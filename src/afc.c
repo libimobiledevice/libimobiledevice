@@ -952,6 +952,58 @@ afc_error_t afc_file_read(afc_client_t client, uint64_t handle, char *data, uint
 	return ret;
 }
 
+afc_error_t afc_file_read_with_offset(afc_client_t client, uint64_t handle, uint64_t offset, char *data, uint32_t length, uint32_t *bytes_read)
+{
+	char *input = NULL;
+	uint32_t bytes_loc = 0;
+	struct readoffsetinfo {
+		uint64_t handle;
+		uint64_t size;
+		uint64_t offset;
+	};
+	afc_error_t ret = AFC_E_SUCCESS;
+
+	if (!client || !client->afc_packet || !client->parent || handle == 0 || !bytes_read || (length && !data))
+		return AFC_E_INVALID_ARG;
+	*bytes_read = 0;
+	if (!length)
+		return AFC_E_SUCCESS;
+	debug_info("called for length %u at offset %llu", length, (unsigned long long)offset);
+
+	afc_lock(client);
+
+	/* Send the read command */
+	struct readoffsetinfo* readinfo = (struct readoffsetinfo*)(AFC_PACKET_DATA_PTR);
+	readinfo->handle = handle;
+	readinfo->size = htole64(length);
+	readinfo->offset = htole64(offset);
+	ret = afc_dispatch_packet(client, AFC_OP_FILE_READ_OFFSET, sizeof(struct readoffsetinfo), NULL, 0, &bytes_loc);
+	if (ret != AFC_E_SUCCESS) {
+		afc_unlock(client);
+		return ret;
+	}
+	/* Receive the data */
+	ret = afc_receive_data(client, &input, &bytes_loc);
+	if (ret != AFC_E_SUCCESS) {
+		free(input);
+		afc_unlock(client);
+		return ret;
+	}
+	if (bytes_loc > length || (bytes_loc && !input)) {
+		free(input);
+		afc_unlock(client);
+		return bytes_loc > length ? AFC_E_TOO_MUCH_DATA : AFC_E_NOT_ENOUGH_DATA;
+	}
+	if (input) {
+		memcpy(data, input, bytes_loc);
+		free(input);
+	}
+
+	afc_unlock(client);
+	*bytes_read = bytes_loc;
+	return ret;
+}
+
 afc_error_t afc_file_write(afc_client_t client, uint64_t handle, const char *data, uint32_t length, uint32_t *bytes_written)
 {
 	uint32_t bytes_loc = 0;
