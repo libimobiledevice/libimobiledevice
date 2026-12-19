@@ -39,11 +39,13 @@
 #include <dirent.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 
 #ifdef _WIN32
 #include <windows.h>
 #include <sys/time.h>
 #include <io.h>
+#include <sys/utime.h>
 #define isatty _isatty
 #define sleep(x) Sleep(x*1000)
 #define S_IFMT          0170000         /* [XSI] type of file mask */
@@ -190,8 +192,8 @@ static void handle_help(afc_client_t afc, int argc, char** argv)
 	printf("ln [-s] FILE [LINK] - create a (symbolic) link to file named LINKNAME\n");
 	printf("        NOTE: This feature has been disabled in newer versions of iOS.\n");
 	printf("rm PATH - remove item at PATH\n");
-	printf("get [-rf] PATH [LOCALPATH] - transfer file at PATH from device to LOCALPATH\n");
-	printf("put [-rf] LOCALPATH [PATH] - transfer local file at LOCALPATH to device at PATH\n");
+	printf("get [-rfp] PATH [LOCALPATH] - transfer file at PATH from device to LOCALPATH\n");
+	printf("put [-rfp] LOCALPATH [PATH] - transfer local file at LOCALPATH to device at PATH\n");
 	printf("\n");
 }
 
@@ -701,7 +703,34 @@ static void handle_remove(afc_client_t afc, int argc, char** argv)
 	}
 }
 
-static uint8_t get_single_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint64_t file_size, uint8_t force_overwrite)
+static uint64_t local_mtime_ns(const struct stat *st)
+{
+#if defined(__APPLE__)
+	return (uint64_t) st->st_mtimespec.tv_sec * 1000000000ULL + st->st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+	return (uint64_t) st->st_mtime * 1000000000ULL;
+#else
+	return (uint64_t) st->st_mtim.tv_sec * 1000000000ULL + st->st_mtim.tv_nsec;
+#endif
+}
+
+static int set_local_mtime(const char *path, uint64_t mtime_ns)
+{
+#ifdef _WIN32
+	struct _utimbuf ut;
+	ut.actime = ut.modtime = (time_t) (mtime_ns / 1000000000ULL);
+	return _utime(path, &ut);
+#else
+	struct timespec ts[2];
+	ts[0].tv_sec = 0;
+	ts[0].tv_nsec = UTIME_OMIT;
+	ts[1].tv_sec = (time_t) (mtime_ns / 1000000000ULL);
+	ts[1].tv_nsec = (long) (mtime_ns % 1000000000ULL);
+	return utimensat(AT_FDCWD, path, ts, 0);
+#endif
+}
+
+static uint8_t get_single_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint64_t file_size, uint64_t mtime, uint8_t force_overwrite, uint8_t preserve)
 {
 	uint64_t fh = 0;
 	afc_error_t err = afc_file_open(afc, srcpath, AFC_FOPEN_RDONLY, &fh);
@@ -778,6 +807,11 @@ static uint8_t get_single_file(afc_client_t afc, const char *srcpath, const char
 	free(buf);
 	fclose(f);
 	afc_file_close(afc, fh);
+	if (preserve && succeed && set_local_mtime(dstpath, mtime) != 0) {
+		fprintf(stderr, "%s: Failed to set modification time of '%s': %s\n", myname, dstpath, strerror(errno));
+		errors++;
+		succeed = 0;
+	}
 	return succeed;
 }
 
@@ -790,10 +824,11 @@ static int __mkdir(const char* path)
 #endif
 }
 
-static uint8_t get_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint8_t force_overwrite, uint8_t recursive_get)
+static uint8_t get_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint8_t force_overwrite, uint8_t recursive_get, uint8_t preserve)
 {
 	plist_t info = NULL;
 	uint64_t file_size = 0;
+	uint64_t mtime = 0;
 	afc_error_t err = afc_get_file_info_plist(afc, srcpath, &info);
 	if (err == AFC_E_OBJECT_NOT_FOUND) {
 		fprintf(stderr, "%s: Failed to read from file '%s': %s (%d)\n", myname, srcpath, afc_strerror(err), err);
@@ -803,6 +838,7 @@ static uint8_t get_file(afc_client_t afc, const char *srcpath, const char *dstpa
 	uint8_t is_dir = 0;
 	if (info) {
 		file_size = plist_dict_get_uint(info, "st_size");
+		mtime = plist_dict_get_uint(info, "st_mtime");
 		const char* ifmt = plist_get_string_ptr(plist_dict_get_item(info, "st_ifmt"), NULL);
 		is_dir = (ifmt && !strcmp(ifmt, "S_IFDIR"));
 		plist_free(info);
@@ -857,7 +893,7 @@ static uint8_t get_file(afc_client_t afc, const char *srcpath, const char *dstpa
 			} else {
 				snprintf(newdst, dst_len, "%s/%s", dstpath, *p);
 			}
-			if (!get_file(afc, testpath, newdst, force_overwrite, recursive_get)) {
+			if (!get_file(afc, testpath, newdst, force_overwrite, recursive_get, preserve)) {
 				succeed = 0;
 				break;
 			}
@@ -867,7 +903,7 @@ static uint8_t get_file(afc_client_t afc, const char *srcpath, const char *dstpa
 		}
 		afc_dictionary_free(entries);
 	} else {
-		succeed = get_single_file(afc, srcpath, dstpath, file_size, force_overwrite);
+		succeed = get_single_file(afc, srcpath, dstpath, file_size, mtime, force_overwrite, preserve);
 	}
 	return succeed;
 }
@@ -879,7 +915,7 @@ static void handle_get(afc_client_t afc, int argc, char **argv)
 		errors++;
 		return;
 	}
-	uint8_t force_overwrite = 0, recursive_get = 0;
+	uint8_t force_overwrite = 0, recursive_get = 0, preserve = 0;
 	char *srcpath = NULL;
 	char *dstpath = NULL;
 	int i = 0;
@@ -891,6 +927,8 @@ static void handle_get(afc_client_t afc, int argc, char **argv)
 			recursive_get = 1;
 		} else if (!strcmp(argv[i], "-f")) {
 			force_overwrite = 1;
+		} else if (!strcmp(argv[i], "-p")) {
+			preserve = 1;
 		} else if (!strcmp(argv[i], "-rf") || !strcmp(argv[i], "-fr")) {
 			recursive_get = 1;
 			force_overwrite = 1;
@@ -937,19 +975,19 @@ static void handle_get(afc_client_t afc, int argc, char **argv)
 		} else {
 			snprintf(newdst, len, "%s/%s", dstpath, basen);
 		}
-		get_file(afc, srcpath, newdst, force_overwrite, recursive_get);
+		get_file(afc, srcpath, newdst, force_overwrite, recursive_get, preserve);
 		free(srcpath);
 		free(newdst);
 		free(dstpath);
 	} else {
 		// target is not a dir or does not exist, just try to create or rewrite it
-		get_file(afc, srcpath, dstpath, force_overwrite, recursive_get);
+		get_file(afc, srcpath, dstpath, force_overwrite, recursive_get, preserve);
 		free(srcpath);
 		free(dstpath);
 	}
 }
 
-static uint8_t put_single_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint8_t force_overwrite)
+static uint8_t put_single_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint8_t force_overwrite, uint8_t preserve)
 {
 	plist_t info = NULL;
 	afc_error_t ret = afc_get_file_info_plist(afc, dstpath, &info);
@@ -1033,10 +1071,18 @@ static uint8_t put_single_file(afc_client_t afc, const char *srcpath, const char
 	free(buf);
 	afc_file_close(afc, fh);
 	fclose(f);
+	if (preserve && succeed) {
+		err = afc_set_file_time(afc, dstpath, local_mtime_ns(&fst));
+		if (err != AFC_E_SUCCESS) {
+			fprintf(stderr, "%s: Failed to set modification time of '%s': %s (%d)\n", myname, dstpath, afc_strerror(err), err);
+			errors++;
+			succeed = 0;
+		}
+	}
 	return succeed;
 }
 
-static uint8_t put_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint8_t force_overwrite, uint8_t recursive_put)
+static uint8_t put_file(afc_client_t afc, const char *srcpath, const char *dstpath, uint8_t force_overwrite, uint8_t recursive_put, uint8_t preserve)
 {
 	if (is_directory(srcpath)) {
 		if (!recursive_put) {
@@ -1092,7 +1138,7 @@ static uint8_t put_file(afc_client_t afc, const char *srcpath, const char *dstpa
 					} else {
 						snprintf(newdst, len, "%s/%s", dstpath, ep->d_name);
 					}
-					if (!put_file(afc, fpath, newdst, force_overwrite, recursive_put)) {
+					if (!put_file(afc, fpath, newdst, force_overwrite, recursive_put, preserve)) {
 						free(newdst);
 						free(fpath);
 						return 0;
@@ -1108,7 +1154,7 @@ static uint8_t put_file(afc_client_t afc, const char *srcpath, const char *dstpa
 			return 0;
 		}
 	} else {
-		return put_single_file(afc, srcpath, dstpath, force_overwrite);
+		return put_single_file(afc, srcpath, dstpath, force_overwrite, preserve);
 	}
 	return 1;
 }
@@ -1121,7 +1167,7 @@ static void handle_put(afc_client_t afc, int argc, char **argv)
 		return;
 	}
 	int i = 0;
-	uint8_t force_overwrite = 0, recursive_put = 0;
+	uint8_t force_overwrite = 0, recursive_put = 0, preserve = 0;
 	for ( ; i < argc; i++) {
 		if (!strcmp(argv[i], "--")) {
 			i++;
@@ -1130,6 +1176,8 @@ static void handle_put(afc_client_t afc, int argc, char **argv)
 			recursive_put = 1;
 		} else if (!strcmp(argv[i], "-f")) {
 			force_overwrite = 1;
+		} else if (!strcmp(argv[i], "-p")) {
+			preserve = 1;
 		} else if (!strcmp(argv[i], "-rf") || !strcmp(argv[i], "-fr")) {
 			recursive_put = 1;
 			force_overwrite = 1;
@@ -1167,7 +1215,7 @@ static void handle_put(afc_client_t afc, int argc, char **argv)
 	afc_error_t err = afc_get_file_info_plist(afc, dstpath, &info);
 	// target does not exist, put directly
 	if (err == AFC_E_OBJECT_NOT_FOUND) {
-		put_file(afc, srcpath, dstpath, force_overwrite, recursive_put);
+		put_file(afc, srcpath, dstpath, force_overwrite, recursive_put, preserve);
 		free(srcpath);
 		free(dstpath);
 	} else {
@@ -1191,10 +1239,10 @@ static void handle_put(afc_client_t afc, int argc, char **argv)
 			free(dstpath);
 			dstpath = get_absolute_path(newdst);
 			free(newdst);
-			put_file(afc, srcpath, dstpath, force_overwrite, recursive_put);
+			put_file(afc, srcpath, dstpath, force_overwrite, recursive_put, preserve);
 		} else {
 			//target is common file, rewrite it
-			put_file(afc, srcpath, dstpath, force_overwrite, recursive_put);
+			put_file(afc, srcpath, dstpath, force_overwrite, recursive_put, preserve);
 		}
 		free(srcpath);
 		free(dstpath);
@@ -1448,7 +1496,7 @@ static void start_cmdline(afc_client_t afc)
 		free(cmd);
 
 		/* process arguments */
-		if (argv && argv[0]) {
+		if (argv && argv[0] && argv[0][0]) {
 			if (process_args(afc, argc, argv) < 0) {
 				break;
 			}
