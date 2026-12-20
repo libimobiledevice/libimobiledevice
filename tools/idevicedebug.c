@@ -25,6 +25,7 @@
 
 #define TOOL_NAME "idevicedebug"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -175,6 +176,148 @@ static debugserver_error_t debugserver_client_handle_response(debugserver_client
 	return dres;
 }
 
+static int debugserver_response_signal(const char *response)
+{
+	char *end = NULL;
+	long signal_number;
+
+	if (response == NULL || response[0] != 'T')
+		return 0;
+
+	signal_number = strtol(response + 1, &end, 16);
+	if (end == response + 1 || signal_number <= 0 || signal_number > 255)
+		return 0;
+	return (int)signal_number;
+}
+
+static const char *target_signal_names[] = {
+	NULL,
+	"HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE",
+	"KILL", "BUS", "SEGV", "SYS", "PIPE", "ALRM", "TERM", "URG",
+	"STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU",
+	"XFSZ", "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2"
+};
+
+static int target_signal_parse(const char *value, int *signal_number)
+{
+	const char *name = value;
+	char *end = NULL;
+	long number;
+	size_t i;
+
+	if (value == NULL || *value == '\0' || signal_number == NULL)
+		return -1;
+
+	errno = 0;
+	number = strtol(value, &end, 10);
+	if (end != value && *end == '\0') {
+		if (errno == ERANGE || number <= 0 || number > 255)
+			return -1;
+		*signal_number = (int)number;
+		return 0;
+	}
+
+	if (strncmp(name, "SIG", 3) == 0)
+		name += 3;
+
+	for (i = 1; i < sizeof(target_signal_names) / sizeof(target_signal_names[0]); i++) {
+		if (strcmp(name, target_signal_names[i]) == 0) {
+			*signal_number = (int)i;
+			return 0;
+		}
+	}
+
+	return -1;
+}
+
+static char *debugserver_continue_packet(
+	const char *response, int signal_number)
+{
+	const char *thread_list = strstr(response, "threads:");
+	const char *stopped_thread = strstr(response, "thread:");
+	const char *stopped_thread_end;
+	size_t stopped_thread_length;
+	size_t packet_size = strlen(response) + 64;
+	char *packet = malloc(packet_size);
+	char *cursor;
+	size_t remaining;
+	int written;
+
+	if (packet == NULL)
+		return NULL;
+	if (stopped_thread == NULL)
+		goto failed;
+	stopped_thread += strlen("thread:");
+	stopped_thread_end = strchr(stopped_thread, ';');
+	stopped_thread_length = stopped_thread_end != NULL
+		? (size_t)(stopped_thread_end - stopped_thread)
+		: strlen(stopped_thread);
+
+	cursor = packet;
+	remaining = packet_size;
+	written = snprintf(cursor, remaining, "vCont;");
+	if (written < 0 || (size_t)written >= remaining)
+		goto failed;
+	cursor += written;
+	remaining -= (size_t)written;
+
+	if (thread_list != NULL) {
+		const char *list_end = strchr(thread_list, ';');
+		const char *item = thread_list + strlen("threads:");
+
+		if (list_end == NULL)
+			list_end = response + strlen(response);
+		while (item < list_end) {
+			const char *item_end = memchr(item, ',', (size_t)(list_end - item));
+			size_t item_length = item_end != NULL
+				? (size_t)(item_end - item)
+				: (size_t)(list_end - item);
+
+			if (item_length != stopped_thread_length
+				|| memcmp(item, stopped_thread, item_length) != 0) {
+				written = snprintf(cursor, remaining, "c:%.*s;",
+					(int)item_length, item);
+				if (written < 0 || (size_t)written >= remaining)
+					goto failed;
+				cursor += written;
+				remaining -= (size_t)written;
+			}
+			item += item_length;
+			if (item < list_end)
+				item++;
+		}
+	}
+
+	written = snprintf(cursor, remaining, "C%x:%.*s",
+		signal_number, (int)stopped_thread_length, stopped_thread);
+	if (written < 0 || (size_t)written >= remaining)
+		goto failed;
+
+	return packet;
+
+failed:
+	free(packet);
+	return NULL;
+}
+
+static debugserver_error_t debugserver_continue_with_signal(
+	debugserver_client_t client, const char *stop_response,
+	int signal_number, char **response)
+{
+	debugserver_command_t command = NULL;
+	debugserver_error_t dres;
+	char *packet = debugserver_continue_packet(stop_response, signal_number);
+
+	if (packet == NULL)
+		return DEBUGSERVER_E_UNKNOWN_ERROR;
+
+	debugserver_command_new(packet, 0, NULL, &command);
+	dres = debugserver_client_send_command(client, command, response, NULL);
+	debugserver_command_free(command);
+	free(packet);
+	return dres;
+}
+
 static void print_usage(int argc, char **argv, int is_error)
 {
 	char *name = strrchr(argv[0], '/');
@@ -191,6 +334,8 @@ static void print_usage(int argc, char **argv, int is_error)
 		"  -u, --udid UDID       target specific device by UDID\n"
 		"  -n, --network         connect to network device\n"
 		"      --detach          detach from app after launch, keeping it running\n"
+		"      --pass-signal SIGNAL\n"
+		"                        pass SIGNAL through debugserver; may be repeated\n"
 		"  -e, --env NAME=VALUE  set environment variable NAME to VALUE\n"
 		"  -d, --debug           enable communication debugging\n"
 		"  -h, --help            prints usage information\n"
@@ -213,6 +358,8 @@ int main(int argc, char *argv[])
 	const char* udid = NULL;
 	int use_network = 0;
 	int detach_after_start = 0;
+	unsigned char pass_signals[256] = { 0 };
+	int pass_signal_count = 0;
 	const char* bundle_identifier = NULL;
 	char* path = NULL;
 	char* working_directory = NULL;
@@ -231,6 +378,7 @@ int main(int argc, char *argv[])
 		{ "udid", required_argument, NULL, 'u' },
 		{ "network", no_argument, NULL, 'n' },
 		{ "detach", no_argument, NULL, 1 },
+		{ "pass-signal", required_argument, NULL, 2 },
 		{ "env", required_argument, NULL, 'e' },
 		{ "version", no_argument, NULL, 'v' },
 		{ NULL, 0, NULL, 0 }
@@ -265,6 +413,21 @@ int main(int argc, char *argv[])
 			break;
 		case 1:
 			detach_after_start = 1;
+			break;
+		case 2:
+			{
+				int signal_number;
+
+				if (target_signal_parse(optarg, &signal_number) < 0) {
+					fprintf(stderr, "ERROR: Invalid signal '%s'.\n", optarg);
+					res = 2;
+					goto cleanup;
+				}
+				if (!pass_signals[signal_number]) {
+					pass_signals[signal_number] = 1;
+					pass_signal_count++;
+				}
+			}
 			break;
 		case 'e':
 			if (!*optarg || strchr(optarg, '=') == NULL) {
@@ -492,6 +655,22 @@ int main(int argc, char *argv[])
 		response = NULL;
 	}
 
+	if (pass_signal_count > 0) {
+		log_debug("Requesting thread lists in stop replies...");
+		debugserver_command_new("QListThreadsInStopReply:1", 0, NULL, &command);
+		dres = debugserver_client_send_command(debugserver_client, command, &response, NULL);
+		debugserver_command_free(command);
+		command = NULL;
+		if (dres != DEBUGSERVER_E_SUCCESS || response == NULL || strncmp(response, "OK", 2) != 0) {
+			fprintf(stderr, "WARNING: debugserver did not enable thread lists in stop replies\n");
+			log_debug("QListThreadsInStopReply response: %s", response != NULL ? response : "(none)");
+		} else {
+			log_debug("Thread lists enabled in stop replies");
+		}
+		free(response);
+		response = NULL;
+	}
+
 	if (cmd == CMD_KILL) {
 		debugserver_command_new("k", 0, NULL, &command);
 		dres = debugserver_client_send_command(debugserver_client, command, &response, NULL);
@@ -545,6 +724,24 @@ int main(int argc, char *argv[])
 			if (response) {
 				log_debug("response: %s", response);
 				if (strncmp(response, "OK", 2) != 0) {
+					int signal_number = debugserver_response_signal(response);
+					if (signal_number > 0
+						&& pass_signals[signal_number]) {
+						log_debug(
+							"Passing signal %d through to the app",
+							signal_number);
+						{
+							char *stop_response = response;
+							response = NULL;
+							dres = debugserver_continue_with_signal(
+								debugserver_client,
+								stop_response,
+								signal_number,
+								&response);
+							free(stop_response);
+						}
+						continue;
+					}
 					dres = debugserver_client_handle_response(debugserver_client, &response, &res);
 					if (dres != DEBUGSERVER_E_SUCCESS) {
 						log_debug("failed to process response; error %d; %s", dres, response);
